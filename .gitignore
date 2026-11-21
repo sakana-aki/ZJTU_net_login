@@ -1,0 +1,7 @@
+# 本机运行状态，不入库
+logs/
+.last_backup_ts
+*.log
+
+# 路由器备份统一放 ~/Projects/Apollo/，不在本仓库
+backups/

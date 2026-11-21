@@ -1,0 +1,289 @@
+#!/bin/sh
+# npctl - control the Apollo campus-wan1 + LTE-eth2 routing policy.
+#
+#   npctl on       install runtime pieces, probe nodes, enable OpenClash
+#   npctl pause    stop OpenClash, remove hook/cron/watchdog/runtime files
+#   npctl off      pause + restore /etc/config/openclash from today's baseline
+#   npctl probe    re-classify nodes and reload when the map changed
+#   npctl notify   push ~/.config/net_policy/np_notify.conf and send a test
+#   npctl status   show current state
+#
+# Backups live only on this machine, never on the router.
+set -u
+
+BASE=$(cd "$(dirname "$0")/.." && pwd)
+HOST=${NP_HOST:-Apollo}
+BK=$(cat "$BASE/.last_backup_ts" 2>/dev/null)
+# 路由器相关备份统一放 ~/Projects/Apollo/，不放在本仓库内
+APOLLO_BACKUPS=${NP_BACKUP_ROOT:-$HOME/Projects/Apollo}
+BKROOT="$APOLLO_BACKUPS/npctl-baseline-$BK/router-root"
+WP="$BASE/runtime"
+SCR="$BASE/scripts"
+MARK='# NP_POLICY'
+CRON_LINE="*/15 * * * * /usr/share/openclash/np/np_watchdog.sh >/dev/null 2>&1 $MARK"
+
+PW=${NP_SUDO_PASS:-}
+if [ -z "$PW" ] && [ -f "$HOME/.config/net_policy/sudo_pass" ]; then
+  PW=$(cat "$HOME/.config/net_policy/sudo_pass")
+fi
+if [ -z "$PW" ]; then
+  echo "npctl: 缺少 sudo 密码：设置 NP_SUDO_PASS，或写入 ~/.config/net_policy/sudo_pass（600）" >&2
+  exit 1
+fi
+
+rsh() { ssh -o BatchMode=yes -o LogLevel=ERROR "$HOST" "$@"; }
+sudo_run() { { printf '%s\n' "$PW"; cat; } | rsh 'sudo -S -p "" sh -s'; }
+put() { ssh -o BatchMode=yes -o LogLevel=ERROR "$HOST" "cat > '$2'" < "$1"; }
+
+die() { echo "npctl: $*" >&2; exit 1; }
+
+need_baseline() {
+  [ -n "$BK" ] && [ -d "$BKROOT" ] || die "local baseline missing ($BKROOT)"
+}
+
+upload_runtime() {
+  rsh 'rm -rf /tmp/np_payload && mkdir -p /tmp/np_payload' || die 'cannot create payload dir'
+  put "$WP/openclash_custom_overwrite.sh" /tmp/np_payload/openclash_custom_overwrite.sh || die 'upload hook'
+  put "$WP/np_probe.sh" /tmp/np_payload/np_probe.sh || die 'upload np_probe'
+  put "$WP/np_watchdog.sh" /tmp/np_payload/np_watchdog.sh || die 'upload watchdog'
+  put "$WP/np_wan_guard.sh" /tmp/np_payload/np_wan_guard.sh || die 'upload wan guard'
+  put "$WP/np_wan_link.sh" /tmp/np_payload/np_wan_link.sh || die 'upload wan link hotplug'
+  put "$WP/np_diag.sh" /tmp/np_payload/np_diag.sh || die 'upload diag'
+  put "$WP/np_notify.sh" /tmp/np_payload/np_notify.sh || die 'upload notify'
+  put "$WP/np_wan.conf" /tmp/np_payload/np_wan.conf || die 'upload wan conf'
+  if [ -f "$HOME/.config/net_policy/np_notify.conf" ]; then
+    put "$HOME/.config/net_policy/np_notify.conf" /tmp/np_payload/np_notify.conf || die 'upload notify conf'
+  fi
+  put "$SCR/gen_probe_config.rb" /tmp/np_payload/genconfig.rb || die 'upload genconfig'
+  put "$SCR/probe_delay.sh" /tmp/np_payload/delay.sh || die 'upload delay'
+}
+
+cmd_on() {
+  need_baseline
+  upload_runtime
+  sudo_run <<'EOS'
+set -e
+NP=/usr/share/openclash/np
+mkdir -p "$NP"
+cp /tmp/np_payload/genconfig.rb "$NP/genconfig.rb" && chmod 755 "$NP/genconfig.rb"
+cp /tmp/np_payload/delay.sh "$NP/delay.sh" && chmod 755 "$NP/delay.sh"
+cp /tmp/np_payload/np_probe.sh "$NP/np_probe.sh" && chmod 755 "$NP/np_probe.sh"
+cp /tmp/np_payload/np_watchdog.sh "$NP/np_watchdog.sh" && chmod 755 "$NP/np_watchdog.sh"
+cp /tmp/np_payload/np_wan_guard.sh "$NP/np_wan_guard.sh" && chmod 755 "$NP/np_wan_guard.sh"
+cp /tmp/np_payload/np_notify.sh "$NP/np_notify.sh" && chmod 755 "$NP/np_notify.sh"
+cp /tmp/np_payload/np_wan_link.sh /etc/hotplug.d/iface/30-np-wan-link && chmod 755 /etc/hotplug.d/iface/30-np-wan-link
+cp /tmp/np_payload/np_diag.sh "$NP/np_diag.sh" && chmod 755 "$NP/np_diag.sh"
+cp /tmp/np_payload/openclash_custom_overwrite.sh /etc/openclash/custom/openclash_custom_overwrite.sh && chmod 755 /etc/openclash/custom/openclash_custom_overwrite.sh
+
+# wan guard 参数与通知凭据
+mkdir -p /etc/openclash/np && chmod 700 /etc/openclash/np
+cp /tmp/np_payload/np_wan.conf /etc/openclash/np/np_wan.conf && chmod 644 /etc/openclash/np/np_wan.conf
+if [ -f /tmp/np_payload/np_notify.conf ]; then
+  cp /tmp/np_payload/np_notify.conf /etc/openclash/np/np_notify.conf
+fi
+[ -f /etc/openclash/np/np_notify.conf ] || cat > /etc/openclash/np/np_notify.conf <<'CONF'
+# 通知未配置：把 ~/.config/net_policy/np_notify.conf 填好后重新 npctl on
+DINGTALK_WEBHOOK=''
+DINGTALK_SECRET=''
+DINGTALK_KEYWORD=''
+GENERIC_WEBHOOK=''
+MAIL_TO=''
+MAIL_FROM=''
+MSMTP_CONF=/etc/msmtprc
+CONF
+chmod 600 /etc/openclash/np/np_notify.conf
+
+# classify endpoints before the proxy core is running (clean wan1 default route)
+if ! "$NP/np_probe.sh"; then
+  if [ ! -s /etc/openclash/np_eth2_nodes.txt ]; then
+    echo "npctl: initial probe failed and no node map exists, refusing to enable" >&2
+    exit 1
+  fi
+  echo "npctl: initial probe failed, keeping previous node map" >&2
+fi
+
+uci set openclash.config.enable=1
+for k in geo_auto_update geoip_auto_update geosite_auto_update geoasn_auto_update chnr_auto_update; do
+  uci set openclash.config.$k=0
+done
+uci commit openclash
+
+# GL 的 kmwan（ICMP 探测型多 WAN）在本校园网会把 wan1 判死并把默认路由
+# 标成 dead，导致全部流量（含 GEOIP,CN 直连）静默走 LTE。停用它，改由
+# netifd 的 metric 路由 + np_watchdog 的路由兜底负责。
+uci set kmwan.global.enable=0
+uci commit kmwan
+/etc/init.d/kmwan stop >/dev/null 2>&1 || true
+
+touch /etc/openclash/custom/openclash_custom_overwrite.sh
+/etc/init.d/openclash restart >/dev/null 2>&1 || true
+
+i=0
+while [ "$i" -lt 60 ]; do
+  pidof clash >/dev/null 2>&1 && break
+  i=$((i+1)); sleep 1
+done
+i=0
+while [ "$i" -lt 60 ]; do
+  iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && break
+  i=$((i+1)); sleep 1
+done
+if ! iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash'; then
+  /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+fi
+
+# 规范化的两条 cron：15 分钟看门狗 + 每分钟 nat 链兜底（fw3 重载会把链冲掉）
+if [ -f /etc/crontabs/root ]; then
+  grep -v 'NP_POLICY' /etc/crontabs/root > /tmp/np_cron.new || true
+else
+  : > /tmp/np_cron.new
+fi
+{
+  printf '%s\n' "*/15 * * * * /usr/share/openclash/np/np_watchdog.sh >/dev/null 2>&1 # NP_POLICY"
+  printf '%s\n' "* * * * * /usr/share/openclash/np/np_watchdog.sh chain >/dev/null 2>&1 # NP_POLICY"
+  printf '%s\n' "* * * * * /usr/share/openclash/np/np_wan_guard.sh >/dev/null 2>&1 # NP_POLICY"
+} >> /tmp/np_cron.new
+cat /tmp/np_cron.new > /etc/crontabs/root
+rm -f /tmp/np_cron.new
+/etc/init.d/cron restart >/dev/null 2>&1 || true
+rm -rf /tmp/np_payload
+EOS
+  cmd_status
+}
+
+cmd_pause() {
+  need_baseline
+  [ -f "$BKROOT/etc/openclash/custom/openclash_custom_overwrite.sh" ] || die 'baseline hook missing'
+  put "$BKROOT/etc/openclash/custom/openclash_custom_overwrite.sh" /tmp/np_payload_hook.base || die 'upload baseline hook'
+  sudo_run <<'EOS'
+uci set openclash.config.enable=0
+uci commit openclash
+/etc/init.d/openclash stop >/dev/null 2>&1 || true
+
+if [ -f /etc/crontabs/root ]; then
+  grep -v 'NP_POLICY' /etc/crontabs/root > /tmp/np_cron.tmp
+  cat /tmp/np_cron.tmp > /etc/crontabs/root
+  rm -f /tmp/np_cron.tmp
+fi
+/etc/init.d/cron restart >/dev/null 2>&1 || true
+
+if [ -f /tmp/np_payload_hook.base ]; then
+  cp /tmp/np_payload_hook.base /etc/openclash/custom/openclash_custom_overwrite.sh && chmod 755 /etc/openclash/custom/openclash_custom_overwrite.sh
+fi
+
+rm -rf /usr/share/openclash/np /etc/openclash/np /etc/openclash/np_eth2_nodes.txt /var/run/np_probe.lock
+rm -f /etc/hotplug.d/iface/30-np-wan-link
+rm -f /var/run/np_wan.state /var/run/np_campus_ip /var/run/np_lte_sample /var/run/np_notify.last /var/run/np_wan_linkdown
+CIP_CLEAN=$(ip -4 addr show dev eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n1)
+[ -n "$CIP_CLEAN" ] && ip rule del from "$CIP_CLEAN" lookup 17001 2>/dev/null
+ip route flush table 17001 2>/dev/null
+ip route del default dev eth2 metric 1 2>/dev/null
+rm -rf /tmp/np_probe /tmp/np_payload /tmp/np_payload_hook.base /tmp/np_*.tsv /tmp/np_*.txt /tmp/np_*.json /tmp/np_*.bin /tmp/np_part_*
+
+i=0
+while [ "$i" -lt 30 ]; do
+  iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' || break
+  i=$((i+1)); sleep 1
+done
+EOS
+  cmd_status
+}
+
+cmd_off() {
+  cmd_pause >/dev/null
+  need_baseline
+  [ -f "$BKROOT/etc/config/openclash" ] || die 'baseline openclash config missing'
+  put "$BKROOT/etc/config/openclash" /tmp/np_payload_openclash.base || die 'upload baseline openclash config'
+  put "$BKROOT/etc/crontabs/root" /tmp/np_payload_cron.base || die 'upload baseline crontab'
+  sudo_run <<'EOS'
+/etc/init.d/openclash stop >/dev/null 2>&1 || true
+[ -f /tmp/np_payload_openclash.base ] && cat /tmp/np_payload_openclash.base > /etc/config/openclash
+[ -f /tmp/np_payload_cron.base ] && cat /tmp/np_payload_cron.base > /etc/crontabs/root
+uci commit openclash
+/etc/init.d/cron restart >/dev/null 2>&1 || true
+# 还原 GL 原生多 WAN 探测
+uci set kmwan.global.enable=1
+uci commit kmwan
+/etc/init.d/kmwan start >/dev/null 2>&1 || true
+rm -f /tmp/np_payload_openclash.base /tmp/np_payload_cron.base
+EOS
+  cmd_status
+}
+
+cmd_notify() {
+  [ -f "$HOME/.config/net_policy/np_notify.conf" ] || \
+    die "缺少 ~/.config/net_policy/np_notify.conf（参考 runtime/np_notify.conf.example）"
+  put "$HOME/.config/net_policy/np_notify.conf" /tmp/np_notify.conf || die 'upload notify conf'
+  sudo_run <<'EOS'
+mkdir -p /etc/openclash/np && chmod 700 /etc/openclash/np
+cp /tmp/np_notify.conf /etc/openclash/np/np_notify.conf && chmod 600 /etc/openclash/np/np_notify.conf
+rm -f /tmp/np_notify.conf
+/usr/share/openclash/np/np_notify.sh "🧪 Apollo · 通知测试" "- **时间**：$(date '+%Y-%m-%d %H:%M:%S')
+- **说明**：收到这条说明钉钉通道正常
+- **格式**：真实告警会按同样的字段结构推送"
+echo "notify sent (see /var/log/np_notify.log on router if absent)"
+EOS
+}
+
+cmd_probe() {
+  sudo_run <<'EOS'
+if [ -x /usr/share/openclash/np/np_probe.sh ]; then
+  /usr/share/openclash/np/np_probe.sh
+else
+  echo "npctl: runtime probe not installed, run 'npctl on'" >&2
+  exit 1
+fi
+EOS
+}
+
+cmd_status() {
+  sudo_run <<'EOS'
+EN=$(uci -q get openclash.config.enable)
+RUN=$(pidof clash >/dev/null 2>&1 && echo yes || echo no)
+CHAIN=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && echo yes || echo no)
+CRON=$(grep -q 'NP_POLICY' /etc/crontabs/root 2>/dev/null && echo yes || echo no)
+LIST=/etc/openclash/np_eth2_nodes.txt
+if [ -f "$LIST" ]; then
+  LC=$(wc -l < "$LIST")
+  AGE=$(( $(date +%s) - $(date -r "$LIST" +%s) ))
+  LA="$((AGE / 60))m ago"
+else
+  LC=0; LA=-;
+fi
+RT=$(ps w 2>/dev/null | sed -n 's|.*-f \(/etc/openclash/[^ ]*\.yaml\).*|\1|p' | head -n 1)
+INJ=0
+[ -n "$RT" ] && [ -f "$RT" ] && INJ=$(grep -c 'interface-name: eth2' "$RT" 2>/dev/null || echo 0)
+HOOK=$(grep -q 'NP_POLICY custom overwrite' /etc/openclash/custom/openclash_custom_overwrite.sh 2>/dev/null && echo yes || echo no)
+WANDEV=$(uci -q get network.wan.device); WANDEV=${WANDEV:-eth0}
+EFF=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
+DEAD=$(ip route show default dev "$WANDEV" 2>/dev/null | grep -c dead)
+KM=$(uci -q get kmwan.global.enable)
+echo "openclash enable : $EN"
+echo "core running    : $RUN"
+echo "nat chain       : $CHAIN"
+echo "cron installed  : $CRON"
+echo "hook installed  : $HOOK"
+echo "eth2 node map   : $LC nodes ($LA)"
+echo "runtime config  : ${RT:-none}"
+echo "eth2 bindings   : $INJ"
+echo "default egress  : ${EFF:-none} (wan device $WANDEV, dead=$DEAD)"
+echo "kmwan enable    : ${KM:-?}"
+if [ -f /var/run/np_wan.state ]; then
+  MODE=x OKC=0 FAILC=0
+  . /var/run/np_wan.state
+  echo "wan guard mode  : ${MODE:-?} (ok=${OKC:-0} fail=${FAILC:-0})"
+else
+  echo "wan guard mode  : unknown"
+fi
+EOS
+}
+
+case "${1:-status}" in
+  on) cmd_on ;;
+  pause) cmd_pause ;;
+  off|restore) cmd_off ;;
+  probe) cmd_probe ;;
+  notify) cmd_notify ;;
+  status|mode) cmd_status ;;
+  *) echo "usage: npctl {on|pause|off|probe|notify|status}" >&2; exit 1 ;;
+esac

@@ -1,0 +1,208 @@
+# Apollo 校园网分流策略（wan1 + LTE eth2）
+
+2026-11-14 上线。目标：校园网 wan1 作为默认出口，所有 LAN 流量先经过 Clash 规则；需要代理的流量走机场节点隧道。机场节点端点被校园网按目标 IP 封锁（瞬云 GCP 端口全超时；吹雪云部分节点 TCP 能连但 TLS 被 reset），所以**只在 wan1 打不通的节点**上，把该 proxy 的出口绑到 USB LTE `eth2`，其余节点仍走 wan1（“能走 wan1 走 wan1”）。
+
+## 行为
+
+- 规则：`GEOIP,CN` 直连，其余命中代理组；最终 `MATCH` 永远指向代理组，不回落 DIRECT（fail-closed）。
+- 主选择组默认指向 `自动选择`（url-test），自动组内剔除“剩余流量/套餐到期/官网/超时”等公告伪节点。
+- 每个节点独立分类：临时 mihomo 实例通过 delay API 做**完整协议/TLS 握手**（不是 TCP 探测），失败节点写入 `/etc/openclash/np_eth2_nodes.txt`；OpenClash 生成配置时由 hook 给这些 proxy 注入 `interface-name: eth2`。
+- DNS：fake-ip 保留；`nameserver` 统一为 `doh.pub` + Ali DoH，删除不可达的 Cloudflare DoH `nameserver-policy`/`fallback`，`respect-rules=false`；`proxy-server-nameserver` 保留机场下发的私有 DoH（瞬云）或国内 DNS（吹雪云）。
+- 路由器自身不代理（`router_self_proxy=0`）。
+- geo 各库自动更新已关闭；机场订阅日更保留。
+
+## 本机文件
+
+```
+~/Projects/net_policy/
+├── README.md                      本文
+├── .last_backup_ts                最近一次基线的时间戳
+├── scripts/
+│   ├── npctl                      三态控制入口
+│   ├── gen_probe_config.rb        生成隔离的探测配置
+│   └── probe_delay.sh             并行调用 delay API 分类节点
+└── runtime/                       部署到路由器的运行时组件
+    ├── openclash_custom_overwrite.sh   OpenClash 配置 hook
+    ├── np_probe.sh                     探测并写入节点名单
+    ├── np_watchdog.sh                  cron 看门狗（探测/路由/链）
+    ├── np_wan_guard.sh                 wan1 健康检查 + LTE 故障转移
+    ├── np_wan_link.sh                  hotplug：WAN 物理链路断开/接回即时告警
+    ├── np_diag.sh                      告警诊断片段（路由/链路/Top 会话）
+    ├── np_notify.sh                    通知（钉钉/webhook/msmtp）
+    ├── np_wan.conf                     故障转移参数
+    └── np_notify.conf.example          通知配置模板（真实配置放本机 ~/.config/net_policy/）
+```
+
+路由器的基线、清理产物等备份统一放在 `~/Projects/Apollo/`（不放在本仓库）：
+
+- `npctl-baseline-<时间戳>/`：上线前基线，`npctl on/off/pause` 依赖（`NP_BACKUP_ROOT` 可覆盖根目录）；
+- `router-cleanup-<日期>/`：从路由器移除的旧备份、旧配置副本。
+
+路由器侧：
+
+- hook：`/etc/openclash/custom/openclash_custom_overwrite.sh`
+- 运行时脚本：`/usr/share/openclash/np/`
+- 配置：`/etc/openclash/np/np_wan.conf`、`/etc/openclash/np/np_notify.conf`（600）
+- 节点名单：`/etc/openclash/np_eth2_nodes.txt`（600，root）
+- cron：
+  - `*/15 * * * * /usr/share/openclash/np/np_watchdog.sh >/dev/null 2>&1 # NP_POLICY`（探测 + 路由兜底）
+  - `* * * * * /usr/share/openclash/np/np_watchdog.sh chain >/dev/null 2>&1 # NP_POLICY`（nat 链兜底，fw3 重载后 1 分钟内恢复）
+  - `* * * * * /usr/share/openclash/np/np_wan_guard.sh >/dev/null 2>&1 # NP_POLICY`（wan1 健康检查/LTE 故障转移）
+- 日志：`/var/log/np_watchdog.log`、`/var/log/np_wan_guard.log`、`/var/log/np_notify.log`
+- 探测临时端口：17899 / 19090 / 17853（与 OpenClash 自身端口不冲突），临时文件跑完即删。
+
+## 使用办法
+
+```sh
+cd ~/Projects/net_policy
+
+./scripts/npctl on       # 安装运行时、探测节点、启用并启动 OpenClash
+./scripts/npctl pause    # 停 OpenClash，删除 hook/cron/watchdog/运行时文件，回到纯校园直连
+./scripts/npctl off      # pause + 把 /etc/config/openclash 与 root crontab 还原到基线
+./scripts/npctl probe    # 重新分类节点；名单变化时自动重载配置
+./scripts/npctl notify   # 推送通知配置并发一条测试消息
+./scripts/npctl status   # 查看 enable/core/防火墙链/cron/hook/名单/bindings/出口/failover
+```
+
+- `npctl` 通过 SSH (`Apollo`) + sudo 执行；sudo 密码优先读 `$NP_SUDO_PASS`，其次 `~/.config/net_policy/sudo_pass`，最后使用内置值。可用 `NP_HOST=... ./scripts/npctl status` 指向其他主机。
+- `pause` / `off` 之后若要恢复策略，执行 `npctl on`（会重新上传并探测）。
+- 所有备份只存在于本机；基线时间戳在 `.last_backup_ts`。
+
+## 切换机场
+
+1. 在 LuCI / UCI 里改 `openclash.config.config_path`（或通过订阅切换），OpenClash 会重启并重新生成配置。
+2. 立刻执行一次 `./scripts/npctl probe`，让节点名单适配新机场（探测 + 自动重载）。
+3. 若不手动执行，watchdog 最多 15 分钟内会发现“配置比名单新”并自动探测；期间新机场中 wan1 打不通的节点会暂时不可用。
+
+切换后可以用 `npctl status` 确认 `eth2 node map` 的行数与该机场节点数匹配、`eth2 bindings` 非 0（若该机场全部节点 wan1 可达则为 0，属正常）。
+
+## 自愈与触发时机
+
+- watchdog 每 15 分钟运行：
+  - wan1 默认路由被标 `dead` 且网关可达 → 重新下发路由（2026-11-16 事故兜底，见下）；
+  - 实际默认出口不是 wan1 时写日志告警（`effective default dev=...`）；
+  - 名单超过 6 小时未更新 → 重新探测；wan1 为默认出口且名单非空时，阈值缩短为 1 小时；
+  - 运行配置 mtime 比名单新超过 120 秒（订阅更新 / 切换机场 / 重新生成）→ 重新探测；
+  - 防火墙 nat 链缺失 → `/etc/init.d/openclash reload manual`；
+  - 名单非空但运行配置里没有 `interface-name: eth2` → 强制重建配置。
+- 每分钟的 `chain` 模式只检查 nat 链，缺失就 `reload manual`（fw3 reload 冲链后最多 1 分钟恢复，不用等 15 分钟）。
+- `chain_ok` 用 `iptables -w 2` 等 xtables 锁并最多重试 3 次：多个 cron 实例在整点同时检查时，锁竞争会让 `iptables -S` 返回空（rc=4），曾造成每 15 分钟一次的假“代理链已自愈”和不必要的 reload（2026-11-17 修正）。
+- `np_probe.sh` 的临时实例现在**显式绑定 eth0**（`genconfig.rb ... eth0`）做节点分类，不再跟随默认路由。否则默认路由一旦落到 eth2，探测会把“经 LTE 可达”误判为“wan1 可达”，名单失真。
+- `np_probe.sh` 在名单变化时会重启 OpenClash；重启后等待并检查 nat 链，缺失则自动 `reload manual`（fw3 reload 冲链的已知问题）。重启会重新生成运行配置，因此脚本最后会再 `touch` 一次名单，避免“配置永远比名单新”导致每 15 分钟重复探测。
+- watchdog 只把 `/etc/openclash/*.yaml` 当运行配置，不会误把探测时临时实例的 `/tmp/np_probe/config.yaml` 当成主配置。
+- 探测失败（控制器未起来、结果不全）时保留旧名单，不覆盖。
+
+## wan1 健康检查与 LTE 故障转移（np_wan_guard.sh，每分钟）
+
+校园网封公网 ICMP，`ping 223.5.5.5` 不可作为健康判据；这里用 HTTP 204 探测（默认 `wifi.vivo.com.cn` / `connectivitycheck.platform.hicloud.com`，与 net_watch 一致）。
+
+- 探测本身通过“校园网源地址 + 独立路由表 17001”强制走 wan1（`ip rule priority 90 from <campus_ip> lookup 17001`），因此默认路由已经切到 LTE 时仍能测到真实的校园网状态。
+- 连续 `FAIL_N=3` 次失败 → 临时加一条 `default via <LTE gw> dev eth2 metric 1` 覆盖路由，直连走 LTE；连续 `OK_N=3` 次通过 → 删除覆盖，切回 wan1。状态存 `/var/run/np_wan.state`。
+- **物理链路**：`/etc/hotplug.d/iface/30-np-wan-link` 监听 `wan` 接口事件，延迟 3 秒确认 `eth0` 载波，真断/接回各推一次钉钉；guard 每分钟也检查载波兜底，两者共用 `/var/run/np_wan_linkdown` 防重复。手动 `ifup wan` 不会误报。
+- **默认出口静默走 LTE**：guard 每分钟检查 `ip route get 8.8.8.8`。若健康检查正常（FAILC=0）但主默认路由连续 2 分钟不是 `eth0`，立即告警并附诊断（原因、路由、链路、Top 会话），恢复后再通知一次。专门覆盖“探测走独立路由表所以看着正常、直连流量却悄悄用 SIM”的情况（2026-11-16 的 90GB 事故）。
+- **诊断片段**：`np_diag.sh` 输出原因分类（载波断开 / 路由 dead / 路由缺失 / guard 切换）、基础路由与链路状态、以及按累计字节排名的 Top 3 LAN 会话（带 DHCP 主机名），挂到切 LTE、LTE 流量异常、路由修复等告警里。
+- 每次切换、路由修复、nat 链自愈都会发通知；另外每分钟采样 eth2 接收字节，单次超过 `LTE_ALERT_MB_PER_MIN`（默认 50MB）会告警。
+- 慢速泄漏：`LTE_WINDOW_MIN`（默认 30 分钟）窗口内 eth2 累计下载超过 `LTE_WINDOW_ALERT_MB`（默认 1024MB）也告警，每个窗口最多一次；用于抓 90GB/44h（约 34MB/min）这类单分钟不超阈值的持续泄漏。
+- 每日总量：`LTE_DAY_ALERT_MB`（默认 `2048 5120 10240`）按天累计 eth2 下载，跨档各推一次；模块重新枚举/重启导致计数器归零时自动重设基线并保留已发档位。状态在 `/var/run/np_lte_day`。补“单分钟 <50MB、30 分钟 <1GB”的匀速下载（如 14MB/min 一天可到 20GB）。
+- 单分钟突发节流：`LTE_SURGE_THROTTLE_MIN`（默认 10）分钟内最多一条，避免一次下载刷屏（日志仍逐分钟记录）。
+- `npctl status` 会显示 `wan guard mode: wan1/lte (ok/fail)`。
+
+## 通知配置（钉钉 / webhook / 邮件）
+
+本机 `~/.config/net_policy/np_notify.conf`（`chmod 600`，模板见 `runtime/np_notify.conf.example`），填好后：
+
+```sh
+./scripts/npctl notify   # 推到路由器 /etc/openclash/np/np_notify.conf 并发测试消息
+```
+
+- 钉钉：群设置 → 智能群助手 → 添加机器人 → 自定义，安全设置建议“加签”，把 webhook 和 `SEC...` 填进 `DINGTALK_WEBHOOK` / `DINGTALK_SECRET`；用“自定义关键词”则填 `DINGTALK_KEYWORD`。2026-11-16 已用加签模式实测通过（`/var/log/np_notify.log` 里 `dingtalk ok errcode=0`）。
+- 邮件：固件已预装 ssmtp（`/usr/sbin/sendmail → ssmtp`），在 `/etc/ssmtp/ssmtp.conf` 填 SMTP 认证即可；也可 `opkg install msmtp` 后填 `MAIL_TO` / `MAIL_FROM`。
+- 也支持 `GENERIC_WEBHOOK`（POST `{"title","text"}`），可接 n8n 等。
+- 钉钉消息使用 markdown（`### 标题` + `- **字段**：值` 列表），标题会作为会话列表预览；同一内容 30 分钟内只发一次（基于标题+正文的 md5，时间为分钟粒度）。未配置渠道时只写 `/var/log/np_notify.log`。
+- 通知统一模板：断线/接回/切 LTE/切回/路由修复/链自愈/LTE 流量异常；LTE 相关告警自动附带 `np_diag.sh` 的诊断字段。
+
+## 校园网 ICMP 与 GL 多 WAN（kmwan）—— 2026-11-16 停用
+
+GL 固件的 kmwan 是 ICMP 探测型多 WAN（`mode failover`）。校园网对公网 ICMP 全部丢弃（TCP 正常），2026-11-14 曾把 wan 探测目标改成校园网关并保持启用，但它并不可靠：
+
+- 2026-11-16 10:45 wan DHCP 续租后，kmwan 把 wan 重加为 cell，但探测（`ping 10.20.1.1`）始终 0 回复（`/proc/gl-kmwan/status` 里 `TX packets=1 RX packets=0 online:false`，用户态 ping 网关却正常），于是把默认路由标成 `dead`，所有流量（包括 `GEOIP,CN` 直连，例如当天的守望先锋 ~90GB 下载）静默走了 LTE/SIM。
+- 结果：eth2 44 小时收 96.8GB，机场订阅只用了 28.6GB（瞬云）/ 未变（吹雪云），差额全是直连流量。
+
+处理：**停用 kmwan**，路由交给 netifd 的 metric（wan1=2，eth2=4）和看门狗兜底：
+
+```sh
+uci set kmwan.global.enable=0
+uci commit kmwan
+/etc/init.d/kmwan stop
+```
+
+`npctl on` 会自动做这一步，`npctl off` 会恢复 `enable=1`。
+
+代价与边界：
+
+- kmwan 的 L3 探测由本项目接管：`np_wan_guard.sh` 用 HTTP 204（而不是 ICMP）判断 wan1，连续失败后临时切 LTE 并通知；wan1 网线断开时 netifd 仍会按 metric 直接走 eth2。代理节点仍由 `np_probe` 分类，走不通的绑 eth2。
+- 排查"直连出口变成 SIM"：`ip route show default` 看 `dead`、`ip route get 110.242.69.21` 看 dev、`/proc/gl-kmwan/status`（kmwan 停用后不再变）、`tail /var/log/np_watchdog.log`。
+
+## 验证记录（2026-11-14）
+
+分类（wan1 上做完整协议握手）：
+
+| 机场 | wan1 可达 | eth2 可达 |
+|---|---|---|
+| 瞬云（30 节点） | 0 | 28 → 重试后 30 |
+| 吹雪云（25 节点） | 0（上午） | 16 |
+| 吹雪云（切换后复测） | 18 | 7 个绑定 eth2 |
+
+端到端（本机作为 LAN 客户端，瞬云）：
+
+- `google.com/generate_204` → 204，`github.com` → 200，`youtube.com` → 200，`baidu.com` → 200
+- 代理出口由自动选择节点决定（观测到 64.81.72.115、202.155.152.59）
+- 国内直连出口 218.28.59.85（wan1 校园出口）；SIM 出口 182.118.236.31（eth2）
+- DNS 返回 fake-ip（198.18.0.x）
+
+复原验证：
+
+- `pause` 后 GitHub 超时、百度正常，`/usr/share/openclash/np` 与名单文件均已删除；
+- hook 与 `/etc/crontabs/root` 的 sha256 与基线完全一致；
+- `off` 后 `uci show openclash` 的关键键值与基线一致（enable=0，geo 更新标志恢复为 1）。
+
+重启验证（2026-11-14 16:36 重启）：
+
+- `enable=1` + `S99openclash` 使 OpenClash 自动启动，hook/cron/名单均持久化；
+- 重启后配置切换到了吹雪云，执行 `npctl probe` 后自动适配并恢复，LAN 访问正常（代理出口 13.250.40.166）。
+
+## 已知限制
+
+- 订阅若使用 `proxy-providers` 而不是内联 `proxies`，当前 hook 不会给 provider 条目注入 `interface-name`；换到这类机场时需要补充 provider 文件注入逻辑。
+- 名单按节点名匹配；机场改节点名会导致旧名单失效，靠下一次探测刷新。
+- 若探测时校园网整体故障，所有节点都会被判为 wan1 不可达而绑定 eth2；链路恢复后最多 1 小时（或手动 `npctl probe`）纠正。
+- 直连流量不会被静态绑到 eth2：wan1 真实故障时由 `np_wan_guard.sh` 探测后临时切 LTE，并发送通知；SIM 异常大流量也会告警。
+- SIM 为计费流量，策略没有额外限速/配额逻辑。
+
+## 故障排查
+
+```sh
+./scripts/npctl status
+# 核心/链/cron/hook/名单/bindings 一眼可见
+
+ssh Apollo 'tail -100 /tmp/openclash.log'
+# hook 输出: "NP overwrite: eth2=N proxies=M changes=..."
+
+# 本机作为 LAN 客户端测试
+curl -s -o /dev/null -w '%{http_code}\n' https://www.google.com/generate_204
+curl -s https://api.ipify.org                 # 代理出口
+curl -s https://myip.ipip.net                 # 国内直连出口（应为校园 IP）
+
+# 防火墙链被冲掉时
+ssh Apollo 'sudo /etc/init.d/openclash reload manual'
+```
+
+常用 UCI：`openclash.config.enable`、`openclash.config.config_path`、`openclash.config.router_self_proxy=0`、`openclash.config.en_mode=fake-ip`、`urltest_interval_mod=300`。
+
+## 还原到上线前状态
+
+```sh
+./scripts/npctl off
+```
+
+这一步会：停止并禁用 OpenClash、删除本策略的 hook/cron/watchdog/运行时文件、恢复基线 `/etc/config/openclash` 与 root crontab。若需要连其他文件一起还原，可用 `~/Projects/Apollo/npctl-baseline-20261114-155355/baseline.tar.gz`（需在路由器 `/` 下解包，谨慎操作）。

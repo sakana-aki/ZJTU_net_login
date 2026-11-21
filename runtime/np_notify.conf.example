@@ -1,0 +1,18 @@
+# NP_POLICY 通知配置示例
+# 复制到本机 ~/.config/net_policy/np_notify.conf（chmod 600），
+# 由 `npctl on` 推到路由器 /etc/openclash/np/np_notify.conf（600）。
+
+# --- 钉钉自定义机器人 ---------------------------------------------------------
+# 群设置 → 智能群助手 → 添加机器人 → 自定义；安全设置建议用“加签”。
+DINGTALK_WEBHOOK=''
+DINGTALK_SECRET=''
+# 若机器人安全设置选的是“自定义关键词”，把关键词填这里（消息会自动带上）
+DINGTALK_KEYWORD=''
+
+# --- 通用 webhook（可选，POST {"title":"...","text":"..."}）-------------------
+GENERIC_WEBHOOK=''
+
+# --- 邮件（可选；路由器需 opkg install msmtp，配置写在 /etc/msmtprc）----------
+MAIL_TO=''
+MAIL_FROM=''
+MSMTP_CONF=/etc/msmtprc
