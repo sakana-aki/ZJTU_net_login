@@ -69,8 +69,17 @@ say() {
 say_access() { say "$ACCESS_LOG" INFO "$@"; }
 say_error()  { say "$ERROR_LOG" ERROR "$@"; }
 
-# HTTP status code for a URL, or 000 on any failure
-http_code() { curl -s --noproxy '*' -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null; }
+# HTTP status code for a URL, or 000 on any failure.
+# 必须绑定 WAN 设备（SO_BINDTODEVICE）：LTE 故障转移后默认路由可能已切到 eth2，
+# 不绑定会把“校园网掉认证（302 门户拦截）”误判成 online，导致永不重新登录。
+WANDEV=${WANDEV:-$(uci -q get network.wan.device 2>/dev/null)}
+http_code() {
+    if [ -n "$WANDEV" ]; then
+        curl -s --noproxy '*' --interface "$WANDEV" -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null
+    else
+        curl -s --noproxy '*' -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null
+    fi
+}
 
 # online if any target answers ping (fallback only, used when curl is missing)
 online_ping() {

@@ -125,7 +125,7 @@ tail -f /root/net_login/logs/error.log
 | `error.log` 不存在或为空 | 正常：只记录故障，一直在线就没有内容 |
 | 一直 `login failed: 账号不存在 / 密码错误` | 检查 `config.json` 中的账号密码 |
 | 提示 `操作过于频繁 / 请求过快` | 门户限流约 5 秒，脚本已内置重试间隔，降低触发频率即可 |
-| `access.log` 一直 `online` 但实际断网 | 探测地址可能被网络拦截，换一个可达的国内 204 地址或调整 `HTTP_CHECK_CODE` |
+| `access.log` 一直 `online` 但实际断网 | 探测地址可能被网络拦截，换一个可达的国内 204 地址或调整 `HTTP_CHECK_CODE`；若路由器有 LTE/第二出口并在故障转移时接管默认路由，必须让检测绑定 WAN 设备（脚本已默认 `--interface $(uci get network.wan.device)`，可用 `WANDEV=` 覆盖）。2026-11-17 曾因未绑定在 LTE 上误判 online 8.5 小时 |
 | `login failed: 该账号已绑定过其他同类型设备` | 开启 `REBIND`（默认）后会自动重绑；仍失败可手动登录门户解绑旧设备 |
 | 出现 `link/DHCP down (...), re-DHCP: ifup wan` | 校园接入层异常，脚本已自动重跑 DHCP；状态变为 `recovered` 即恢复 |
 | 日志不再更新 | 检查 cron 是否运行、`/etc/crontabs/root` 是否有检测条目，并手动运行 `net_watch.sh once` 看报错 |

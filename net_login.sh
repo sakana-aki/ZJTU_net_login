@@ -28,6 +28,9 @@ TRYTIME_MAX=$(cfg_get TRYTIME_MAX)
 [ -z "$TRYTIME_MAX" ] && TRYTIME_MAX=1
 TIMEOUT=$(cfg_get TIMEOUT)
 [ -z "$TIMEOUT" ] && TIMEOUT=3
+# 登录请求必须走 WAN 设备：LTE 故障转移后默认路由可能已切到备用线路，
+# 门户 IP 只有校园网侧可达，不绑定会导致登录请求超时。
+WANDEV=${WANDEV:-$(uci -q get network.wan.device 2>/dev/null)}
 REBIND=$(cfg_get REBIND)
 [ -z "$REBIND" ] && REBIND=1
 
@@ -150,7 +153,7 @@ encrypt_qs() {
 
 # 抓登录页，成功则设置全局 iv；返回 0=有表单，1=请求出错，2=无表单(已在线)
 fetch_page() {
-    curl -sS -m "$TIMEOUT" --noproxy '*' -A "$UA" \
+    curl -sS -m "$TIMEOUT" --noproxy '*' ${WANDEV:+--interface "$WANDEV"} -A "$UA" \
         -c "$COOKIE" -b "$COOKIE" -o "$LOGIN_HTML" "$LOGIN_URL" || return 1
     grep -q frmLogin "$LOGIN_HTML" || return 2
     iv=$(html_field iv)
@@ -161,7 +164,7 @@ fetch_page() {
 # 以 $1=query string、$2=iv 加密后 POST 到 $3，响应写入 $RESP
 post_encrypted() {
     data=$(encrypt_qs "$1" "$2") || return 1
-    curl -sS -m "$TIMEOUT" --noproxy '*' -A "$UA" -b "$COOKIE" -c "$COOKIE" \
+    curl -sS -m "$TIMEOUT" --noproxy '*' ${WANDEV:+--interface "$WANDEV"} -A "$UA" -b "$COOKIE" -c "$COOKIE" \
         -H "Referer: $LOGIN_URL" \
         -H "Accept: application/json, text/javascript, */*; q=0.01" \
         --data-urlencode "data=$data" --data-urlencode "iv=$2" \
