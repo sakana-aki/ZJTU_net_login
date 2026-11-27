@@ -116,6 +116,12 @@ uci commit openclash
 uci set kmwan.global.enable=0
 uci commit kmwan
 /etc/init.d/kmwan stop >/dev/null 2>&1 || true
+/etc/init.d/kmwan disable >/dev/null 2>&1 || true
+
+if [ -x /etc/init.d/watchcat ]; then
+  /etc/init.d/watchcat stop >/dev/null 2>&1 || true
+  /etc/init.d/watchcat disable >/dev/null 2>&1 || true
+fi
 
 touch /etc/openclash/custom/openclash_custom_overwrite.sh
 /etc/init.d/openclash restart >/dev/null 2>&1 || true
@@ -191,6 +197,16 @@ while [ "$i" -lt 30 ]; do
   iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' || break
   i=$((i+1)); sleep 1
 done
+
+# 暂停时恢复 GL 原生 kmwan 与 watchcat（如已安装）
+uci set kmwan.global.enable=1
+uci commit kmwan
+/etc/init.d/kmwan enable >/dev/null 2>&1 || true
+/etc/init.d/kmwan start >/dev/null 2>&1 || true
+if [ -x /etc/init.d/watchcat ]; then
+  /etc/init.d/watchcat enable >/dev/null 2>&1 || true
+  /etc/init.d/watchcat start >/dev/null 2>&1 || true
+fi
 EOS
   cmd_status
 }
@@ -210,7 +226,12 @@ uci commit openclash
 # 还原 GL 原生多 WAN 探测
 uci set kmwan.global.enable=1
 uci commit kmwan
+/etc/init.d/kmwan enable >/dev/null 2>&1 || true
 /etc/init.d/kmwan start >/dev/null 2>&1 || true
+if [ -x /etc/init.d/watchcat ]; then
+  /etc/init.d/watchcat enable >/dev/null 2>&1 || true
+  /etc/init.d/watchcat start >/dev/null 2>&1 || true
+fi
 rm -f /tmp/np_payload_openclash.base /tmp/np_payload_cron.base
 EOS
   cmd_status
