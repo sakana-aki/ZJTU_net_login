@@ -37,14 +37,14 @@ REBIND=$(cfg_get REBIND)
 # 等价于 JS 的 encodeURIComponent。注：省略了 '!()* 这些不会出现的字符——
 # 百分号编码可逆，服务端解密后再统一解码，得到的是同一份字段值。
 urlencode() {
-    s=$1 out= i=0
-    while [ "$i" -lt "${#s}" ]; do
-        c=${s:$i:1}
+    s=$1 out=
+    while [ -n "$s" ]; do
+        c=${s%"${s#?}"}
+        s=${s#?}
         case "$c" in
             [a-zA-Z0-9._~-]) out="${out}${c}" ;;
             *) out="${out}$(printf '%%%02X' "'$c")" ;;
         esac
-        i=$((i + 1))
     done
     printf '%s' "$out"
 }
@@ -63,14 +63,17 @@ utf8() {
 
 # 解码服务端 JSON 转义（\uXXXX、\n、\"、\\ 等），让日志显示可读中文而非 认 之类
 deesc() {
-    s=$1 out= i=0 n=${#s}
-    while [ "$i" -lt "$n" ]; do
-        c=${s:$i:1}
-        if [ "$c" = '\' ]; then
-            i=$((i + 1))
-            c=${s:$i:1}
+    s=$1
+    while [ -n "$s" ]; do
+        c=${s%"${s#?}"}
+        s=${s#?}
+        if [ "$c" = '\' ] && [ -n "$s" ]; then
+            c=${s%"${s#?}"}
+            s=${s#?}
             case "$c" in
-                u)  h=${s:$((i + 1)):4}; i=$((i + 4))
+                u)  rest=${s#????}
+                    h=${s%"$rest"}
+                    s=$rest
                     cp=$(printf '%d' "0x$h" 2>/dev/null) || cp=63
                     utf8 "$cp" ;;
                 n)  printf '\n' ;;
@@ -83,18 +86,17 @@ deesc() {
         else
             printf '%s' "$c"
         fi
-        i=$((i + 1))
     done
 }
 
 # ASCII 字符串按字节转十六进制（替代 od|tr，纯 busybox 兼容）。
 # key/iv 恒为 ASCII，逐字符 %02X 即可，无多字节问题。
 hex_ascii() {
-    s=$1 out= i=0
-    while [ "$i" -lt "${#s}" ]; do
-        c=${s:$i:1}
+    s=$1 out=
+    while [ -n "$s" ]; do
+        c=${s%"${s#?}"}
+        s=${s#?}
         out="${out}$(printf '%02X' "'$c")"
-        i=$((i + 1))
     done
     printf '%s' "$out"
 }
