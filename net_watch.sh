@@ -84,7 +84,7 @@ http_code() {
 # online if any target answers ping (fallback only, used when curl is missing)
 online_ping() {
     for t in $PING_TARGETS; do
-        if ping -q -c "$PING_COUNT" -W "$PING_WAIT" "$t" >/dev/null 2>&1; then
+        if ping -q -c "$PING_COUNT" -W "$PING_WAIT" ${WANDEV:+-I "$WANDEV"} "$t" >/dev/null 2>&1; then
             return 0
         fi
     done
@@ -101,7 +101,7 @@ online_domestic() {
 }
 
 # default IPv4 gateway of the WAN link (empty if none)
-default_gw() { ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1; }
+default_gw() { ip route show default ${WANDEV:+dev "$WANDEV"} 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1; }
 
 # ARP state of a neighbor (empty if there is no entry)
 neigh_state() { ip neigh show "$1" 2>/dev/null | awk 'NF{print $NF; exit}'; }
@@ -202,7 +202,7 @@ say_error_throttled() {
 capture_state() {
     s=""
     for t in $PING_TARGETS; do
-        if ping -q -c 1 -W 2 "$t" >/dev/null 2>&1; then s="$s $t=ok"; else s="$s $t=no"; fi
+        if ping -q -c 1 -W 2 ${WANDEV:+-I "$WANDEV"} "$t" >/dev/null 2>&1; then s="$s $t=ok"; else s="$s $t=no"; fi
     done
     gw=$(default_gw); arp=none
     [ -n "$gw" ] && arp=$(neigh_state "$gw")
