@@ -5,6 +5,7 @@
 ## 行为
 
 - 规则：`GEOIP,CN` 直连，其余命中代理组；最终 `MATCH` 永远指向代理组，不回落 DIRECT（fail-closed）。
+- 模式联动：`openclash.config.proxy_mode=global` 时自动把 `china_ip_route` 置 0（国内 IP 不再在防火墙层被 RETURN，TCP/UDP 全部交给 Clash）；切回 `rule` 等模式自动恢复为 1。由 `np_mode_guard.sh` 每分钟校正，面板切换模式后最多 1 分钟生效。
 - 主选择组默认指向 `自动选择`（url-test），自动组内剔除“剩余流量/套餐到期/官网/超时”等公告伪节点。
 - 每个节点独立分类：临时 mihomo 实例通过 delay API 做**完整协议/TLS 握手**（不是 TCP 探测），失败节点写入 `/etc/openclash/np_eth2_nodes.txt`；OpenClash 生成配置时由 hook 给这些 proxy 注入 `interface-name: eth2`。
 - DNS：fake-ip 保留；`nameserver` 统一为 `doh.pub` + Ali DoH，删除不可达的 Cloudflare DoH `nameserver-policy`/`fallback`，`respect-rules=false`；`proxy-server-nameserver` 保留机场下发的私有 DoH（瞬云）或国内 DNS（吹雪云）。
@@ -25,6 +26,7 @@
     ├── openclash_custom_overwrite.sh   OpenClash 配置 hook
     ├── np_probe.sh                     探测并写入节点名单
     ├── np_watchdog.sh                  cron 看门狗（探测/路由/链）
+    ├── np_mode_guard.sh                cron：全局模式联动 china_ip_route
     ├── np_wan_guard.sh                 wan1 健康检查 + LTE 故障转移
     ├── np_wan_link.sh                  hotplug：WAN 物理链路断开/接回即时告警
     ├── np_diag.sh                      告警诊断片段（路由/链路/Top 会话）
@@ -47,8 +49,9 @@
 - cron：
   - `*/15 * * * * /usr/share/openclash/np/np_watchdog.sh >/dev/null 2>&1 # NP_POLICY`（探测 + 路由兜底）
   - `* * * * * /usr/share/openclash/np/np_watchdog.sh chain >/dev/null 2>&1 # NP_POLICY`（nat 链兜底，fw3 重载后 1 分钟内恢复）
+  - `* * * * * /usr/share/openclash/np/np_mode_guard.sh >/dev/null 2>&1 # NP_POLICY`（全局模式联动 china_ip_route）
   - `* * * * * /usr/share/openclash/np/np_wan_guard.sh >/dev/null 2>&1 # NP_POLICY`（wan1 健康检查/LTE 故障转移）
-- 日志：`/var/log/np_watchdog.log`、`/var/log/np_wan_guard.log`、`/var/log/np_notify.log`
+- 日志：`/var/log/np_watchdog.log`、`/var/log/np_mode_guard.log`、`/var/log/np_wan_guard.log`、`/var/log/np_notify.log`
 - 探测临时端口：17899 / 19090 / 17853（与 OpenClash 自身端口不冲突），临时文件跑完即删。
 
 ## 使用办法
@@ -57,6 +60,7 @@
 cd ~/Projects/net_policy
 
 ./scripts/npctl on       # 安装运行时、探测节点、启用并启动 OpenClash
+./scripts/npctl apply    # 只同步运行时脚本+cron（不探测、不重启），并立即校正当前模式
 ./scripts/npctl pause    # 停 OpenClash，删除 hook/cron/watchdog/运行时文件，回到纯校园直连
 ./scripts/npctl off      # pause + 把 /etc/config/openclash 与 root crontab 还原到基线
 ./scripts/npctl probe    # 重新分类节点；名单变化时自动重载配置
@@ -91,6 +95,20 @@ cd ~/Projects/net_policy
 - `np_probe.sh` 在名单变化时会重启 OpenClash；重启后等待并检查 nat 链，缺失则自动 `reload manual`（fw3 reload 冲链的已知问题）。重启会重新生成运行配置，因此脚本最后会再 `touch` 一次名单，避免“配置永远比名单新”导致每 15 分钟重复探测。
 - watchdog 只把 `/etc/openclash/*.yaml` 当运行配置，不会误把探测时临时实例的 `/tmp/np_probe/config.yaml` 当成主配置。
 - 探测失败（控制器未起来、结果不全）时保留旧名单，不覆盖。
+
+## 运行模式联动（np_mode_guard.sh，每分钟）
+
+目标：**全局模式就全交给 Clash，规则模式恢复国内直连**。
+
+- `proxy_mode=global` → `openclash.config.china_ip_route=0`：OpenClash 生成的 nat/mangle `openclash` 链里不再有
+  `-m set --match-set china_ip_route dst -j RETURN`，所有 LAN 的 TCP/UDP（含 QUIC，`enable_udp_proxy=1` 时 tproxy）
+  都进入 Clash，由 GLOBAL 组决定出口。此时国内域名即使拿到真实 IP，也会被 REDIRECT/TPROXY。
+- `proxy_mode=rule`（或 direct 等）→ `china_ip_route=1`：恢复防火墙层国内 IP 直连，避免让国内流量进 Clash。
+- 只在取值不一致时 `uci commit` + `/etc/init.d/openclash reload manual`；OpenClash 正在 start/stop/reload 时跳过本轮，
+  下一分钟重试。日志 `/var/log/np_mode_guard.log`。
+- 面板/ LuCI 切换运行模式后，OpenClash 会先用旧值重建一次规则；guard 在 1 分钟内把它们纠正，期间会有一次短暂重载。
+- 注意：全局模式下 QUIC 对非国内 IP 仍被 `disable_udp_quic=1` 拒绝（回落 TCP 进 Clash），国内 UDP 也会被 tproxy 进 Clash；
+  P2P、游戏 UDP、RustDesk 这类对 fake-ip/代理敏感的应用在全局模式下可能异常，需要时切回规则模式。
 
 ## wan1 健康检查与 LTE 故障转移（np_wan_guard.sh，每分钟）
 

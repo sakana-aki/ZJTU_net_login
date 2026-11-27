@@ -105,6 +105,13 @@ if check_campus; then
   fi
 else
   FAILC=$((FAILC + 1)); OKC=0
+  if [ "$MODE" = wan1 ] && [ "$FAILC" -eq $((FAIL_N - 1)) ] && [ -x /root/net_login/net_watch.sh ]; then
+    /root/net_login/net_watch.sh once >/dev/null 2>&1 || true
+    if check_campus; then
+      OKC=1; FAILC=0
+      log "campus recovered via net_watch pre-failover re-login"
+    fi
+  fi
   if [ "$MODE" = wan1 ] && [ "$FAILC" -ge "$FAIL_N" ]; then
     if lte_ready && set_lte; then
       MODE=lte

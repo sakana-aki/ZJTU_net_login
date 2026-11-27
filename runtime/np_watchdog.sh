@@ -6,9 +6,10 @@ NP_DIR=/usr/share/openclash/np
 STATE=/etc/openclash/np_eth2_nodes.txt
 WANDEV=$(uci -q get network.wan.device)
 WANDEV=${WANDEV:-eth0}
-MAX_AGE_WAN1=3600     # wan1 是默认出口且名单非空时，最多 1 小时复测一次
+MAX_AGE_WAN1=10800    # wan1 是默认出口且名单非空时，最多 3 小时复测一次
 MAX_AGE=21600         # 其余情况 6 小时
 LOG=/var/log/np_watchdog.log
+LOCK=/var/run/np_watchdog.lock
 
 log() { logger -t np_policy "$*"; echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG"; }
 notify() { [ -x "$NP_DIR/np_notify.sh" ] && "$NP_DIR/np_notify.sh" "$1" "$2" >/dev/null 2>&1; }
@@ -40,6 +41,17 @@ restore_chain() {
 
 [ "$(uci -q get openclash.config.enable)" = 1 ] || exit 0
 pidof clash >/dev/null 2>&1 || exit 0
+
+if ! mkdir "$LOCK" 2>/dev/null; then
+  lock_age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
+  if [ "$lock_age" -gt 300 ]; then
+    rm -rf "$LOCK"
+    mkdir "$LOCK" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 if [ "${1:-}" = "chain" ]; then
   chain_ok || restore_chain
