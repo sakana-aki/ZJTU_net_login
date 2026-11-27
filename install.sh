@@ -220,6 +220,8 @@ do_uninstall() {
     fi
     info "removed suite cron entries from $CRONTAB"
     [ -f /etc/logrotate.d/net_login ] && { rm -f /etc/logrotate.d/net_login; info "removed /etc/logrotate.d/net_login"; }
+    pkill -f "$DEST/net_watch.sh" 2>/dev/null || true
+    restart_cron
     echo
     info "uninstalled. scripts & logs kept in $DEST and the log dir; delete manually if wanted."
 }
