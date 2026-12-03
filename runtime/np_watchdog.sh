@@ -1,8 +1,9 @@
 #!/bin/sh
 # NP_POLICY watchdog
 #   np_watchdog.sh         (cron */15) wan1 路由兜底 + 探测/重建
-#   np_watchdog.sh chain   (cron * * * *) 只检查 OpenClash nat 链
+#   np_watchdog.sh chain   (cron * * * *) 只检查 OpenClash 代理链（兼容 TUN）
 NP_DIR=/usr/share/openclash/np
+. "$NP_DIR/np_lib.sh" 2>/dev/null || true
 STATE=/etc/openclash/np_eth2_nodes.txt
 WANDEV=$(uci -q get network.wan.device)
 WANDEV=${WANDEV:-eth0}
@@ -22,6 +23,13 @@ fi
 # `iptables -S` 会 rc=4 且输出为空，直接 grep 会误判为“链没丢”。
 # 用 -w 等锁，并最多重试 3 次，避免假告警和无谓的 OpenClash reload。
 chain_ok() {
+  # Mode-aware: fake-ip/redir use the nat openclash chain; TUN modes use
+  # utun + the mangle chain and intentionally have no nat chain.
+  if type np_chain_ok_retry >/dev/null 2>&1; then
+    np_chain_ok_retry
+    return $?
+  fi
+  # Fallback for an older deployment that predates np_lib.sh.
   i=0
   while [ "$i" -lt 3 ]; do
     iptables -w 2 -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && return 0
@@ -32,10 +40,10 @@ chain_ok() {
 }
 
 restore_chain() {
-  log "nat chain missing, reload manual"
+  log "proxy chain missing ($(np_en_mode 2>/dev/null || echo unknown) mode), reload manual"
   /etc/init.d/openclash reload manual >/dev/null 2>&1
   notify "🔧 Apollo · 代理链已自愈" "- **时间**：$(date '+%Y-%m-%d %H:%M:%S')
-- **事件**：OpenClash 的 nat/tproxy 链被防火墙重载冲掉
+- **事件**：OpenClash 的代理链/路由被防火墙重载冲掉（当前模式 $(np_en_mode 2>/dev/null || echo unknown)）
 - **处理**：已自动 reload 恢复"
 }
 
@@ -53,12 +61,23 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
+reloading() {
+  if type np_openclash_busy >/dev/null 2>&1; then
+    np_openclash_busy
+    return $?
+  fi
+  ps w 2>/dev/null | grep -q '/etc/init.d/[o]penclash'
+}
+
 if [ "${1:-}" = "chain" ]; then
+  # utun/mangle and nat chains are transient during a reload; let the next
+  # tick do the check instead of stacking another reload.
+  reloading && exit 0
   chain_ok || restore_chain
   exit 0
 fi
 
-chain_ok || restore_chain
+reloading || { chain_ok || restore_chain; }
 
 # --- wan1 默认路由兜底 --------------------------------------------------------
 # 2026-11-16: GL 的 kmwan（ICMP 探测型多 WAN）把 wan1 默认路由标成 dead，
@@ -81,7 +100,13 @@ $(diag)"
 fi
 
 EFF=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
-[ "$EFF" = "$WANDEV" ] || log "effective default dev=$EFF (want $WANDEV); LTE may be in use"
+# In TUN mode the main table may legitimately resolve to utun; the real
+# exit is decided inside Clash, so do not report it as an LTE takeover.
+if [ "$EFF" = "utun" ] && type np_is_tun >/dev/null 2>&1 && np_is_tun; then
+  :
+elif [ "$EFF" != "$WANDEV" ]; then
+  log "effective default dev=$EFF (want $WANDEV); LTE may be in use"
+fi
 
 RT=$(ps w 2>/dev/null | sed -n 's|.*-f \(/etc/openclash/[^ ]*\.yaml\).*|\1|p' | head -n1)
 [ -n "$RT" ] && [ -f "$RT" ] || exit 0
@@ -95,7 +120,12 @@ fi
 cfg_mtime=$(date -r "$RT" +%s 2>/dev/null || echo 0)
 
 age=$((now - mtime))
-[ "$EFF" = "$WANDEV" ] && [ -s "$STATE" ] && MAX_AGE=$MAX_AGE_WAN1
+WMODE=wan1
+[ -f /var/run/np_wan.state ] && WMODE=$(sed -n 's/^MODE=//p' /var/run/np_wan.state | head -n1)
+if [ -s "$STATE" ] && [ "${WMODE:-wan1}" = "wan1" ] && \
+   { [ "$EFF" = "$WANDEV" ] || { [ "$EFF" = "utun" ] && type np_is_tun >/dev/null 2>&1 && np_is_tun; }; }; then
+  MAX_AGE=$MAX_AGE_WAN1
+fi
 
 if [ "$age" -gt "$MAX_AGE" ] || [ "$cfg_mtime" -gt $((mtime + 120)) ]; then
   "$NP_DIR/np_probe.sh" >/dev/null 2>&1

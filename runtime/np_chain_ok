@@ -1,0 +1,9 @@
+#!/bin/sh
+# NP_POLICY chain probe used by OpenClash's patched watchdog/init.
+# Exit 0 when the proxy firewall plumbing exists for the CURRENT run mode.
+# Kept as a standalone executable so files outside this project can call it
+# without sourcing shell code.
+NP_DIR=/usr/share/openclash/np
+[ -r "$NP_DIR/np_lib.sh" ] || exit 1
+. "$NP_DIR/np_lib.sh"
+np_chain_ok_retry

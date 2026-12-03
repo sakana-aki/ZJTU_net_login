@@ -5,6 +5,7 @@
 #   其它模式(rule/direct)：china_ip_route=1 —— 恢复国内 IP 直连。
 # 只有 uci 值与目标不一致时才 commit + reload manual；每分钟最多动作一次。
 NP_DIR=/usr/share/openclash/np
+. "$NP_DIR/np_lib.sh" 2>/dev/null || true
 LOG=/var/log/np_mode_guard.log
 LOCK=/var/run/np_mode_guard.lock
 
@@ -40,13 +41,13 @@ uci set openclash.config.china_ip_route="$want"
 uci commit openclash
 /etc/init.d/openclash reload manual >/dev/null 2>&1
 
-# 事后校验只记日志、不反复重载；nat 链缺失由 np_watchdog.sh chain 负责
+# 事后校验只记日志、不反复重载；链缺失由 np_watchdog.sh chain 负责。
+# fake-ip/redir 看 nat 链；TUN 看 mangle 链（TUN 模式没有 nat openclash 链）。
 sleep 2
-if iptables -w 2 -t nat -S openclash >/dev/null 2>&1; then
-  if iptables -w 2 -t nat -S openclash 2>/dev/null | grep -q -- '--match-set china_ip_route dst'; then
-    have=1
-  else
-    have=0
-  fi
-  [ "$have" = "$want" ] || log "WARN: nat china_ip_route state=${have} want=${want} after reload"
+have=0
+if type np_china_route_return >/dev/null 2>&1; then
+  np_china_route_return && have=1
+elif iptables -w 2 -t nat -S openclash >/dev/null 2>&1; then
+  iptables -w 2 -t nat -S openclash 2>/dev/null | grep -q -- '--match-set china_ip_route dst' && have=1
 fi
+[ "$have" = "$want" ] || log "WARN: $(np_en_mode 2>/dev/null || echo unknown) china_ip_route state=${have} want=${want} after reload"

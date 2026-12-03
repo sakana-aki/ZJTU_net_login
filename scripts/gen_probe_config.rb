@@ -19,7 +19,7 @@ c['external-controller'] = "127.0.0.1:#{ctl}"
 c['secret'] = ''
 # Probing only needs the proxies; rules/groups would drag in GeoIP assets.
 %w[port socks-port redir-port tproxy-port tun proxy-groups rule-providers
-   sub-rules rules tunnels].each { |k| c.delete(k) }
+   sub-rules rules tunnels listeners ebpf routing-mark interface-name sniffer].each { |k| c.delete(k) }
 c['mode'] = 'direct'
 
 d = (c['dns'] ||= {})
@@ -29,6 +29,7 @@ d['enhanced-mode'] = 'normal'
 d['nameserver'] = ['https://doh.pub/dns-query']
 d['fallback'] = []
 d['respect-rules'] = false
+d['default-nameserver'] = ['223.5.5.5', '119.29.29.29', '114.114.114.114']
 d.delete('nameserver-policy')
 d.delete('fallback-filter')
 

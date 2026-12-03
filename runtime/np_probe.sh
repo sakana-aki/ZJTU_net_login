@@ -5,6 +5,7 @@
 # overwrite hook binds it to eth2 (LTE). Requires root.
 umask 077
 NP_DIR=/usr/share/openclash/np
+. "$NP_DIR/np_lib.sh" 2>/dev/null || true
 STATE=/etc/openclash/np_eth2_nodes.txt
 LOCK=/var/run/np_probe.lock
 CORE=/etc/openclash/core/clash_meta
@@ -92,15 +93,21 @@ if [ "$changed" = 1 ] && [ "$(uci -q get openclash.config.enable)" = 1 ] && pido
   # so bump the hook mtime to force a full rebuild.
   touch /etc/openclash/custom/openclash_custom_overwrite.sh
   /etc/init.d/openclash restart >/dev/null 2>&1
-  i=0
-  while [ "$i" -lt 60 ]; do
-    iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && break
-    i=$((i + 1))
-    sleep 1
-  done
-  # fw3 reload races can wipe the chain right after a restart
-  iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' || \
-    /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+  if type np_chain_wait >/dev/null 2>&1; then
+    # fake-ip/redir wait for the nat chain; TUN waits for utun + mangle chain.
+    np_chain_wait 60 up || /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+  else
+    # Fallback for an older deployment that predates np_lib.sh.
+    i=0
+    while [ "$i" -lt 60 ]; do
+      iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && break
+      i=$((i + 1))
+      sleep 1
+    done
+    # fw3 reload races can wipe the chain right after a restart
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' || \
+      /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+  fi
   # restart regenerates the runtime config; re-stamp the map so the watchdog
   # does not treat that newer config as a reason to probe again.
   touch "$STATE"

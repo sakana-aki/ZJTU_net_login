@@ -37,12 +37,105 @@ put() { ssh -o BatchMode=yes -o LogLevel=ERROR "$HOST" "cat > '$2'" < "$1"; }
 
 die() { echo "npctl: $*" >&2; exit 1; }
 
+# OpenClash 自带 watchdog 和 init 里的防火墙自愈检查都写死了 nat 链。
+# TUN 模式按设计不建 nat openclash 链，若不改这两处，watchdog 每分钟都会
+# 认为“规则丢了”并 reload。这里做幂等替换：转到 np_chain_ok（模式感知），
+# 并在安装前用路由器上的 sh -n 校验。
+patch_openclash_files() {
+  rsh 'cat /usr/share/openclash/openclash_watchdog.sh' > /tmp/np_oc_wd.cur 2>/dev/null || return 0
+  rsh 'cat /etc/init.d/openclash' > /tmp/np_oc_init.cur 2>/dev/null || return 0
+  python3 - /tmp/np_oc_wd.cur /tmp/np_oc_init.cur /tmp/np_oc_wd.new /tmp/np_oc_init.new <<'PY' || return 0
+import re, sys
+wd_p, init_p, wd_o, init_o = sys.argv[1:5]
+wd = open(wd_p).read()
+init = open(init_p).read()
+
+wd_marker = 'NP_POLICY: chain check is mode-aware'
+wd_block = '''## Restore OpenClash rules if an external fw3 reload flushed them
+## NP_POLICY: chain check is mode-aware (TUN modes have no nat openclash chain)
+   if pidof clash >/dev/null 2>&1 && [ "$(uci -q get openclash.config.enable)" = "1" ]; then
+      NP_RELOADING=0
+      ps w 2>/dev/null | grep -q '/etc/init.d/[o]penclash' && NP_RELOADING=1
+      NP_CHAIN_OK=0
+      if [ -x /usr/share/openclash/np/np_chain_ok ]; then
+         /usr/share/openclash/np/np_chain_ok && NP_CHAIN_OK=1
+      elif iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- "-j openclash"; then
+         NP_CHAIN_OK=1
+      fi
+      if [ "$NP_RELOADING" = 0 ] && [ "$NP_CHAIN_OK" = 0 ]; then
+         LOG_WATCHDOG "OpenClash Firewall Rules Missing, Restoring..."
+         /etc/init.d/openclash reload manual
+      fi
+   fi
+'''
+if wd_marker not in wd:
+    pat = re.compile(r'## Restore OpenClash rules if an external fw3 reload flushed them.*?(\n   sleep 60)', re.S)
+    wd2 = pat.sub(lambda m: wd_block.rstrip('\n') + m.group(1), wd, count=1)
+    if wd2 == wd:
+        if '   sleep 60' in wd:
+            wd2 = wd.replace('   sleep 60', wd_block + '   sleep 60', 1)
+        else:
+            print('watchdog patch failed: loop anchor not found', file=sys.stderr)
+            sys.exit(1)
+    wd = wd2
+
+init_marker = 'NP_POLICY: mode-aware chain check'
+init_block = '''      ## NP_POLICY: mode-aware chain check (TUN modes have no nat openclash chain)
+      if [ -x /usr/share/openclash/np/np_chain_ok ]; then
+         /usr/share/openclash/np/np_chain_ok || RELOAD_COUNT=0
+      else
+         iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- "-j openclash" || RELOAD_COUNT=0
+      fi
+'''
+if init_marker not in init:
+    old = '      iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- "-j openclash" || RELOAD_COUNT=0'
+    if old in init:
+        init = init.replace(old, init_block.rstrip('\n'), 1)
+    else:
+        anchor = '      if [ "$RELOAD_COUNT" -ge "$MAX_RELOAD" ]; then'
+        if anchor in init:
+            init = init.replace(anchor, init_block + anchor, 1)
+        else:
+            print('init patch failed: anchor not found', file=sys.stderr)
+            sys.exit(1)
+
+open(wd_o, 'w').write(wd)
+open(init_o, 'w').write(init)
+PY
+  put /tmp/np_oc_wd.new /tmp/np_oc_wd.new || return 0
+  put /tmp/np_oc_init.new /tmp/np_oc_init.new || return 0
+  if ! rsh 'sh -n /tmp/np_oc_wd.new && sh -n /tmp/np_oc_init.new'; then
+    echo "npctl: patched OpenClash files failed sh -n, skipped install" >&2
+    rm -f /tmp/np_oc_wd.cur /tmp/np_oc_init.cur /tmp/np_oc_wd.new /tmp/np_oc_init.new
+    return 0
+  fi
+  {
+    printf '%s\n' "$PW"
+    cat <<'EOS'
+set -e
+[ -f /usr/share/openclash/openclash_watchdog.sh.np_bak ] || \
+  cp -p /usr/share/openclash/openclash_watchdog.sh /usr/share/openclash/openclash_watchdog.sh.np_bak
+[ -f /etc/init.d/openclash.np_bak ] || cp -p /etc/init.d/openclash /etc/init.d/openclash.np_bak
+cat /tmp/np_oc_wd.new > /usr/share/openclash/openclash_watchdog.sh
+chmod 755 /usr/share/openclash/openclash_watchdog.sh
+cat /tmp/np_oc_init.new > /etc/init.d/openclash
+chmod 755 /etc/init.d/openclash
+rm -f /tmp/np_oc_wd.new /tmp/np_oc_init.new
+# 不主动杀 watchdog：它在 procd 下运行，旧进程仍用旧检查，fake-ip 模式下
+# 行为正确；切到 TUN 会重启 OpenClash，新 watchdog 自然加载。
+EOS
+  } | rsh 'sudo -S -p "" sh -s'
+  rm -f /tmp/np_oc_wd.cur /tmp/np_oc_init.cur /tmp/np_oc_wd.new /tmp/np_oc_init.new
+}
+
 need_baseline() {
   [ -n "$BK" ] && [ -d "$BKROOT" ] || die "local baseline missing ($BKROOT)"
 }
 
 upload_runtime() {
   rsh 'rm -rf /tmp/np_payload && mkdir -p /tmp/np_payload' || die 'cannot create payload dir'
+  put "$WP/np_lib.sh" /tmp/np_payload/np_lib.sh || die 'upload np_lib'
+  put "$WP/np_chain_ok" /tmp/np_payload/np_chain_ok || die 'upload np_chain_ok'
   put "$WP/openclash_custom_overwrite.sh" /tmp/np_payload/openclash_custom_overwrite.sh || die 'upload hook'
   put "$WP/np_probe.sh" /tmp/np_payload/np_probe.sh || die 'upload np_probe'
   put "$WP/np_watchdog.sh" /tmp/np_payload/np_watchdog.sh || die 'upload watchdog'
@@ -62,10 +155,23 @@ upload_runtime() {
 cmd_on() {
   need_baseline
   upload_runtime
+  # Install the mode-aware chain probe before touching the patched watchdog:
+  # otherwise a TUN-configured restart could briefly see "no chain" and reload.
+  sudo_run <<'EOS'
+set -e
+NP=/usr/share/openclash/np
+mkdir -p "$NP" /etc/openclash/np
+chmod 700 /etc/openclash/np
+cp /tmp/np_payload/np_lib.sh "$NP/np_lib.sh" && chmod 644 "$NP/np_lib.sh"
+cp /tmp/np_payload/np_chain_ok "$NP/np_chain_ok" && chmod 755 "$NP/np_chain_ok"
+EOS
+  patch_openclash_files
   sudo_run <<'EOS'
 set -e
 NP=/usr/share/openclash/np
 mkdir -p "$NP"
+cp /tmp/np_payload/np_lib.sh "$NP/np_lib.sh" && chmod 644 "$NP/np_lib.sh"
+cp /tmp/np_payload/np_chain_ok "$NP/np_chain_ok" && chmod 755 "$NP/np_chain_ok"
 cp /tmp/np_payload/genconfig.rb "$NP/genconfig.rb" && chmod 755 "$NP/genconfig.rb"
 cp /tmp/np_payload/delay.sh "$NP/delay.sh" && chmod 755 "$NP/delay.sh"
 cp /tmp/np_payload/np_probe.sh "$NP/np_probe.sh" && chmod 755 "$NP/np_probe.sh"
@@ -131,16 +237,21 @@ while [ "$i" -lt 60 ]; do
   pidof clash >/dev/null 2>&1 && break
   i=$((i+1)); sleep 1
 done
-i=0
-while [ "$i" -lt 60 ]; do
-  iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && break
-  i=$((i+1)); sleep 1
-done
-if ! iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash'; then
-  /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+. "$NP/np_lib.sh" 2>/dev/null || true
+if type np_chain_wait >/dev/null 2>&1; then
+  np_chain_wait 60 up || /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+else
+  i=0
+  while [ "$i" -lt 60 ]; do
+    iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && break
+    i=$((i+1)); sleep 1
+  done
+  if ! iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash'; then
+    /etc/init.d/openclash reload manual >/dev/null 2>&1 || true
+  fi
 fi
 
-# 规范化的两条 cron：15 分钟看门狗 + 每分钟 nat 链兜底（fw3 重载会把链冲掉）
+# 规范化的两条 cron：15 分钟看门狗 + 每分钟代理链兜底（fw3 重载会把链冲掉）
 if [ -f /etc/crontabs/root ]; then
   grep -v 'NP_POLICY' /etc/crontabs/root > /tmp/np_cron.new || true
 else
@@ -183,7 +294,37 @@ if [ -f /tmp/np_payload_hook.base ]; then
   cp /tmp/np_payload_hook.base /etc/openclash/custom/openclash_custom_overwrite.sh && chmod 755 /etc/openclash/custom/openclash_custom_overwrite.sh
 fi
 
-rm -rf /usr/share/openclash/np /etc/openclash/np /etc/openclash/np_eth2_nodes.txt /var/run/np_probe.lock /var/run/np_watchdog.lock /var/run/np_mode_guard.lock
+# 等代理链/TUN 清理完（模式感知），再删除运行时文件
+. /usr/share/openclash/np/np_lib.sh 2>/dev/null || true
+if type np_chain_wait >/dev/null 2>&1; then
+  np_chain_wait 30 down || true
+else
+  i=0
+  while [ "$i" -lt 30 ]; do
+    if ! iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && \
+       ! iptables -t mangle -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && \
+       ! ip link show utun >/dev/null 2>&1; then
+      break
+    fi
+    i=$((i+1)); sleep 1
+  done
+fi
+ip rule del fwmark 0x162 table 354 2>/dev/null || true
+ip route flush table 354 2>/dev/null || true
+
+# 还原被 NP 修补的 OpenClash 文件并删除 .np_bak
+if [ -f /usr/share/openclash/openclash_watchdog.sh.np_bak ]; then
+  cp -p /usr/share/openclash/openclash_watchdog.sh.np_bak /usr/share/openclash/openclash_watchdog.sh
+  chmod 755 /usr/share/openclash/openclash_watchdog.sh
+  rm -f /usr/share/openclash/openclash_watchdog.sh.np_bak
+fi
+if [ -f /etc/init.d/openclash.np_bak ]; then
+  cp -p /etc/init.d/openclash.np_bak /etc/init.d/openclash
+  chmod 755 /etc/init.d/openclash
+  rm -f /etc/init.d/openclash.np_bak
+fi
+
+rm -rf /usr/share/openclash/np /etc/openclash/np /etc/openclash/np_eth2_nodes.txt /var/run/np_probe.lock /var/run/np_watchdog.lock /var/run/np_mode_guard.lock /var/run/np_wan_guard.lock
 rm -f /etc/hotplug.d/iface/30-np-wan-link
 rm -f /var/run/np_wan.state /var/run/np_campus_ip /var/run/np_lte_sample /var/run/np_notify.last /var/run/np_wan_linkdown /var/run/np_effc.state /var/run/np_eff_alert /var/run/np_lte_surge_ts /var/run/np_lte_win /var/run/np_lte_day
 CIP_CLEAN=$(ip -4 addr show dev eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n1)
@@ -191,12 +332,6 @@ CIP_CLEAN=$(ip -4 addr show dev eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\
 ip route flush table 17001 2>/dev/null
 ip route del default dev eth2 metric 1 2>/dev/null
 rm -rf /tmp/np_probe /tmp/np_payload /tmp/np_payload_hook.base /tmp/np_*.tsv /tmp/np_*.txt /tmp/np_*.json /tmp/np_*.bin /tmp/np_part_*
-
-i=0
-while [ "$i" -lt 30 ]; do
-  iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' || break
-  i=$((i+1)); sleep 1
-done
 
 # 暂停时恢复 GL 原生 kmwan 与 watchcat（如已安装）
 uci set kmwan.global.enable=1
@@ -262,6 +397,8 @@ set -e
 NP=/usr/share/openclash/np
 mkdir -p "$NP" /etc/openclash/np
 chmod 700 /etc/openclash/np
+cp /tmp/np_payload/np_lib.sh "$NP/np_lib.sh" && chmod 644 "$NP/np_lib.sh"
+cp /tmp/np_payload/np_chain_ok "$NP/np_chain_ok" && chmod 755 "$NP/np_chain_ok"
 cp /tmp/np_payload/genconfig.rb "$NP/genconfig.rb" && chmod 755 "$NP/genconfig.rb"
 cp /tmp/np_payload/delay.sh "$NP/delay.sh" && chmod 755 "$NP/delay.sh"
 cp /tmp/np_payload/np_probe.sh "$NP/np_probe.sh" && chmod 755 "$NP/np_probe.sh"
@@ -291,8 +428,12 @@ fi
 cat /tmp/np_cron.new > /etc/crontabs/root
 rm -f /tmp/np_cron.new
 /etc/init.d/cron restart >/dev/null 2>&1 || true
-"$NP/np_mode_guard.sh" || true
 rm -rf /tmp/np_payload
+EOS
+  patch_openclash_files
+  # 先补丁再校正模式：mode_guard 可能触发 reload，需用已打补丁的链检查
+  sudo_run <<'EOS'
+/usr/share/openclash/np/np_mode_guard.sh || true
 EOS
   cmd_status
 }
@@ -313,9 +454,16 @@ cmd_status() {
 EN=$(uci -q get openclash.config.enable)
 RUN=$(pidof clash >/dev/null 2>&1 && echo yes || echo no)
 PMODE=$(uci -q get openclash.config.proxy_mode)
+ENMODE=$(uci -q get openclash.config.en_mode)
 CIP=$(uci -q get openclash.config.china_ip_route)
 case "$PMODE" in global) WANT=0;; *) WANT=1;; esac
-CHAIN=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && echo yes || echo no)
+. /usr/share/openclash/np/np_lib.sh 2>/dev/null || true
+if type np_chain_ok_retry >/dev/null 2>&1; then
+  CHAIN=$(np_chain_ok_retry && echo yes || echo no)
+else
+  CHAIN=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && echo yes || echo no)
+fi
+UTUN=$(ip link show utun >/dev/null 2>&1 && echo yes || echo no)
 CRON=$(grep -q 'NP_POLICY' /etc/crontabs/root 2>/dev/null && echo yes || echo no)
 LIST=/etc/openclash/np_eth2_nodes.txt
 if [ -f "$LIST" ]; then
@@ -329,16 +477,19 @@ RT=$(ps w 2>/dev/null | sed -n 's|.*-f \(/etc/openclash/[^ ]*\.yaml\).*|\1|p' | 
 INJ=0
 [ -n "$RT" ] && [ -f "$RT" ] && INJ=$(grep -c 'interface-name: eth2' "$RT" 2>/dev/null || echo 0)
 HOOK=$(grep -q 'NP_POLICY custom overwrite' /etc/openclash/custom/openclash_custom_overwrite.sh 2>/dev/null && echo yes || echo no)
+PATCH=$(grep -q 'NP_POLICY' /usr/share/openclash/openclash_watchdog.sh 2>/dev/null && grep -q 'NP_POLICY' /etc/init.d/openclash 2>/dev/null && echo yes || echo no)
 WANDEV=$(uci -q get network.wan.device); WANDEV=${WANDEV:-eth0}
 EFF=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n 1)
 DEAD=$(ip route show default dev "$WANDEV" 2>/dev/null | grep -c dead)
 KM=$(uci -q get kmwan.global.enable)
 echo "openclash enable : $EN"
 echo "core running    : $RUN"
+echo "run mode        : ${ENMODE:-?}"
 echo "proxy mode      : ${PMODE:-?} (china_ip_route=${CIP:-?}, want=${WANT})"
-echo "nat chain       : $CHAIN"
+echo "proxy chain     : $CHAIN (utun=$UTUN)"
 echo "cron installed  : $CRON"
 echo "hook installed  : $HOOK"
+echo "oc tun patch    : $PATCH"
 echo "eth2 node map   : $LC nodes ($LA)"
 echo "runtime config  : ${RT:-none}"
 echo "eth2 bindings   : $INJ"

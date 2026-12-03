@@ -16,6 +16,8 @@ r1=$(ip route show default dev "$LTEDEV" 2>/dev/null | head -n1)
 dead=$(printf '%s' "$r0" | grep -c dead)
 st=$(tr '\n' ' ' < "$STATE" 2>/dev/null)
 km=$(uci -q get kmwan.global.enable 2>/dev/null)
+enm=$(uci -q get openclash.config.en_mode 2>/dev/null)
+utun=$(ip link show utun >/dev/null 2>&1 && echo up || echo none)
 
 cause="未发现异常路由，LTE 流量可能来自节点绑定或临时切换"
 if [ "$car0" = 0 ]; then
@@ -26,12 +28,16 @@ elif [ -z "$r0" ]; then
   cause="wan1 默认路由缺失（netifd 接口 down 或 DHCP 失联）"
 elif ip route show default dev "$LTEDEV" 2>/dev/null | grep -q 'metric 1'; then
   cause="健康检查连续失败，守护脚本已切到 LTE"
+elif [ "$eff" = "utun" ] && [ "$utun" = "up" ]; then
+  cause="TUN 模式接管（主表 utun 为预期），LTE 流量来自 eth2 节点绑定或临时切换"
+elif [ "$utun" = "up" ]; then
+  cause="TUN 模式运行中（主表直连走 ${eff:-$WANDEV}），LTE 流量来自 eth2 绑定节点"
 fi
 
 echo "- **原因**：$cause"
 echo "- **出口**：生效 ${eff:-?}；$WANDEV=${r0:-无默认}；$LTEDEV=${r1:-无默认}"
 echo "- **链路**：$WANDEV carrier=${car0:-?}${cip:+ / $cip}；$LTEDEV carrier=${car1:-?}"
-echo "- **守护**：${st:-无状态}kmwan=${km:-?}（0=已停用）"
+echo "- **守护**：${st:-无状态}kmwan=${km:-?}（0=已停用）run_mode=${enm:-?} utun=${utun}"
 
 if command -v conntrack >/dev/null 2>&1; then
   conntrack -L -o extended 2>/dev/null | awk '

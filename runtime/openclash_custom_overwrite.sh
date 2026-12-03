@@ -85,8 +85,14 @@ groups.each do |g|
   mig.each { |n| g['proxies'] << n unless g['proxies'].include?(n) }
 end
 
-# 5) fail closed: the final rule must target a proxy group, never DIRECT
+# 5) let Google Play GGC domains (xn--ngstr-lra8j.com) fall through to GEOIP,CN,DIRECT / MATCH
+#    so mainland China GGC nodes (e.g. 114.250.x.x) go DIRECT instead of timing out via overseas proxies.
 rules = Value['rules'].is_a?(Array) ? Value['rules'] : []
+before_len = rules.size
+rules.reject! { |r| r.is_a?(String) && r =~ /\ADOMAIN-SUFFIX\s*,\s*xn--ngstr-lra8j\.com\s*,/i }
+changed << 'ggc-geoip' if rules.size != before_len
+
+# 6) fail closed: the final rule must target a proxy group, never DIRECT
 real = proxies.map { |p| p['name'] }.compact
 idx = rules.rindex { |r| r.is_a?(String) && r =~ /\A(MATCH|FINAL)\s*,/ }
 if idx
