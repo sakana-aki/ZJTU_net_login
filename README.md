@@ -156,6 +156,11 @@ tail -f /root/net_login/logs/error.log
   同时删除 `FOREIGN_CHECK_URL` 配置项。
 - 变更：`access.log` 中设备重绑成功单独记录为 `recovered (device rebound)`。
 
+## 相关套件
+
+- `net_policy/`：校园网 wan1 + USB LTE（eth2）分流、OpenClash 节点分类与故障转移套件，
+  详见 `net_policy/README.md`。与登录脚本相互独立，可单独部署。
+
 ## License
 
 仅用于学习交流，请遵守相关法律法规与学校网络管理规定。
