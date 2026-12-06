@@ -439,13 +439,49 @@ EOS
 }
 
 cmd_probe() {
+  # 探测最长可跑十几分钟（全灭场景约 11 分钟）。在路由器本机用 nohup
+  # 脱离 SSH 会话启动：本机断网/关终端不会再触发 SIGHUP 把 probe 打死
+  # （曾出现名单已写完但未应用、留下孤儿内核和 stale 锁）。路由器没有
+  # setsid，靠 nohup + np_probe 自身的 HUP trap 双保险。
   sudo_run <<'EOS'
-if [ -x /usr/share/openclash/np/np_probe.sh ]; then
-  /usr/share/openclash/np/np_probe.sh
-else
+LOG=/var/log/np_probe.log
+if [ ! -x /usr/share/openclash/np/np_probe.sh ]; then
   echo "npctl: runtime probe not installed, run 'npctl on'" >&2
   exit 1
 fi
+: > "$LOG"
+nohup /usr/share/openclash/np/np_probe.sh >>"$LOG" 2>&1 </dev/null &
+PID=$!
+sleep 2
+if [ -d "/proc/$PID" ]; then
+  echo "probe started (pid $PID, log $LOG)"
+else
+  echo "probe exited immediately:" >&2
+  cat "$LOG" >&2
+  exit 1
+fi
+EOS
+
+  # 先等锁出现（最多 15s），再等它消失；probe 正常结束会自己删锁。
+  i=0
+  while [ "$i" -lt 15 ]; do
+    out=$(rsh 'test -d /var/run/np_probe.lock && echo RUN || echo GONE' 2>/dev/null)
+    [ "$out" = RUN ] && break
+    sleep 3; i=$((i + 3))
+  done
+  # 上限 30 分钟；SSH 短暂失败不中断等待。
+  i=0
+  while [ "$i" -lt 1800 ]; do
+    out=$(rsh 'test -d /var/run/np_probe.lock && echo RUN || echo GONE' 2>/dev/null)
+    [ "$out" = GONE ] && break
+    sleep 5; i=$((i + 5))
+  done
+  if [ "$i" -ge 1800 ]; then
+    echo "npctl: probe 超过 30 分钟仍未结束，请到路由器检查 /var/log/np_probe.log" >&2
+    exit 1
+  fi
+  sudo_run <<'EOS'
+cat /var/log/np_probe.log
 EOS
 }
 

@@ -61,6 +61,24 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
+# --- probe 残留自愈 ----------------------------------------------------------
+# probe 若被 SIGKILL（kill -9/OOM 等不可捕获终止），会留下 stale 锁和
+# 占着 19090 的 /tmp/np_probe 临时内核，导致之后的 probe 报
+# "another probe is running" 或端口冲突。锁超过 2 分钟且没有 np_probe
+# 进程时，判定为残留：清锁、删临时文件、杀掉孤儿内核。
+PROBE_LOCK=/var/run/np_probe.lock
+if [ -d "$PROBE_LOCK" ]; then
+  probe_age=$(( $(date +%s) - $(date -r "$PROBE_LOCK" +%s 2>/dev/null || echo 0) ))
+  if [ "$probe_age" -gt 120 ] && ! ps w 2>/dev/null | grep -q '[n]p_probe\.sh'; then
+    rm -rf "$PROBE_LOCK" /tmp/np_probe /tmp/np_proxies.json /tmp/np_names.txt \
+           /tmp/np_results.tsv /tmp/np_part_*
+    for p in $(ps w 2>/dev/null | awk '/[c]lash_meta -d \/tmp\/np_probe/ {print $1}'); do
+      kill -9 "$p" 2>/dev/null
+    done
+    log "cleaned stale np_probe lock and orphan probe core"
+  fi
+fi
+
 reloading() {
   if type np_openclash_busy >/dev/null 2>&1; then
     np_openclash_busy
@@ -74,6 +92,25 @@ if [ "${1:-}" = "chain" ]; then
   # tick do the check instead of stacking another reload.
   reloading && exit 0
   chain_ok || restore_chain
+  # 换机场/改配置后 runtime config 会比节点名单新。15 分钟的 watchdog
+  # 可能正好被 OpenClash 重启打断而错过一轮，这里每分钟兜一次：发现配置
+  # 更新则后台启动 probe（10 分钟内不重复尝试，probe 自己也会加锁）。
+  CRT=$(ps w 2>/dev/null | sed -n 's|.*-f \(/etc/openclash/[^ ]*\.yaml\).*|\1|p' | head -n1)
+  if [ -n "$CRT" ] && [ -f "$CRT" ] && [ ! -d /var/run/np_probe.lock ]; then
+    cm=$(date -r "$CRT" +%s 2>/dev/null || echo 0)
+    sm=0
+    [ -f "$STATE" ] && sm=$(date -r "$STATE" +%s 2>/dev/null || echo 0)
+    if [ "$cm" -gt $((sm + 120)) ]; then
+      STAMP=/var/run/np_probe_attempt
+      la=0
+      [ -f "$STAMP" ] && la=$(date -r "$STAMP" +%s 2>/dev/null || echo 0)
+      if [ $(( $(date +%s) - la )) -gt 600 ]; then
+        touch "$STAMP"
+        /usr/bin/nohup "$NP_DIR/np_probe.sh" >>/var/log/np_probe.log 2>&1 </dev/null &
+        log "probe auto-started: runtime config newer than node map"
+      fi
+    fi
+  fi
   exit 0
 fi
 
@@ -128,6 +165,7 @@ if [ -s "$STATE" ] && [ "${WMODE:-wan1}" = "wan1" ] && \
 fi
 
 if [ "$age" -gt "$MAX_AGE" ] || [ "$cfg_mtime" -gt $((mtime + 120)) ]; then
+  log "probe triggered: map_age=${age}s cfg_minus_map=$((cfg_mtime - mtime))s"
   "$NP_DIR/np_probe.sh" >/dev/null 2>&1
   exit 0
 fi

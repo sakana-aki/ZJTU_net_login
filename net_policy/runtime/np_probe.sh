@@ -26,11 +26,15 @@ if ! mkdir "$LOCK" 2>/dev/null; then
 fi
 CORE_PID=
 cleanup() {
+  # 防止信号重入：HUP/TERM 连发时只清理一次。
+  trap - EXIT INT TERM HUP
   [ -n "$CORE_PID" ] && kill "$CORE_PID" 2>/dev/null
   rm -rf "$TMP" /tmp/np_proxies.json /tmp/np_names.txt /tmp/np_results.tsv /tmp/np_part_*
   rm -rf "$LOCK"
 }
-trap cleanup EXIT INT TERM
+# HUP 必须处理：探测经 SSH 启动，会话断开时 sshd 会发 SIGHUP；
+# 以前不捕获 HUP 会导致名单写完但未应用，还留下孤儿内核和 stale 锁。
+trap cleanup EXIT INT TERM HUP
 
 rm -rf "$TMP"
 mkdir -p "$TMP"
@@ -60,7 +64,9 @@ if [ "${n:-0}" -le 0 ]; then
   exit 1
 fi
 
-PAR=2 TRIES=3 sh "$NP_DIR/delay.sh" 127.0.0.1:19090 8000 >"$TMP/results.tsv" 2>"$TMP/summary"
+# PAR=4：全灭场景下 54 个节点每个要 3×8s 才判失败，并发翻倍可把
+# 11 分钟的探测压到 ~5.5 分钟；正常可达时几乎无影响。
+PAR=4 TRIES=3 sh "$NP_DIR/delay.sh" 127.0.0.1:19090 8000 >"$TMP/results.tsv" 2>"$TMP/summary"
 total=$(wc -l < "$TMP/results.tsv")
 [ "$total" -gt 0 ] || { echo "np_probe: no probe results" >&2; exit 1; }
 expected=$(jq -r '
