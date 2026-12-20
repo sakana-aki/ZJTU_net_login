@@ -32,6 +32,8 @@ need_files() {
     [ -f "$CONF" ]              || die "missing $CONF"
     chmod 600 "$CONF" 2>/dev/null
     chmod +x "$DEST/net_login.sh" "$DEST/net_watch.sh" "$DEST/install.sh" 2>/dev/null
+    [ -f "$DEST/net_masquerade.sh" ] && chmod +x "$DEST/net_masquerade.sh" 2>/dev/null
+    [ -f "$DEST/net_switch.sh" ] && chmod +x "$DEST/net_switch.sh" 2>/dev/null
 }
 
 # ---------- dependency check / install ----------
@@ -173,6 +175,9 @@ do_install() {
         /etc/init.d/watchcat stop >/dev/null 2>&1 || true
         /etc/init.d/watchcat disable >/dev/null 2>&1 || true
     fi
+    if [ -x "$DEST/net_masquerade.sh" ]; then
+        "$DEST/net_masquerade.sh" on || warn "masquerade setup failed (non-fatal)"
+    fi
     echo
     info "install done, running one check now:"
     "$DEST/net_watch.sh" once || echo "[install] check/login did not pass (offline or no real account), see logs above"
@@ -204,6 +209,9 @@ do_status() {
     fi
     echo; echo "== cron =="; grep -e net_login -e net_watch -e logrotate "$CRONTAB" 2>/dev/null || echo "(none)"
     echo; echo "== logrotate =="; [ -f /etc/logrotate.d/net_login ] && cat /etc/logrotate.d/net_login || echo "(no /etc/logrotate.d/net_login)"
+    if [ -x "$DEST/net_masquerade.sh" ]; then
+        echo; echo "== masquerade =="; "$DEST/net_masquerade.sh" status
+    fi
     LOG_DIR=$(cfg_get LOG_DIR); [ -z "$LOG_DIR" ] && LOG_DIR=$LOG_DIR_DEFAULT
     echo; echo "== logs ($LOG_DIR) =="
     ls -l "$LOG_DIR" 2>/dev/null || echo "(no logs yet, run once: $DEST/net_watch.sh once)"
@@ -225,6 +233,24 @@ do_uninstall() {
     fi
     info "removed suite cron entries from $CRONTAB"
     [ -f /etc/logrotate.d/net_login ] && { rm -f /etc/logrotate.d/net_login; info "removed /etc/logrotate.d/net_login"; }
+    if [ -x "$DEST/net_masquerade.sh" ]; then
+        "$DEST/net_masquerade.sh" off
+    else
+        # Fallback cleanup even if net_masquerade.sh was deleted before uninstall
+        if command -v iptables >/dev/null 2>&1; then
+            while iptables -w 2 -t mangle -D POSTROUTING -j net_login_masq 2>/dev/null; do :; done
+            iptables -w 2 -t mangle -F net_login_masq 2>/dev/null || true
+            iptables -w 2 -t mangle -X net_login_masq 2>/dev/null || true
+            while iptables -w 2 -t nat -D PREROUTING -j net_login_masq_nat 2>/dev/null; do :; done
+            iptables -w 2 -t nat -F net_login_masq_nat 2>/dev/null || true
+            iptables -w 2 -t nat -X net_login_masq_nat 2>/dev/null || true
+        fi
+        rm -f /etc/firewall.net_login_masq /etc/sysctl.d/99-net_login-masq.conf "$DEST/.masq_orig"
+        command -v sysctl >/dev/null 2>&1 && sysctl -w net.ipv4.tcp_timestamps=1 >/dev/null 2>&1 || true
+        if command -v uci >/dev/null 2>&1 && uci -q get firewall.net_login_masq >/dev/null 2>&1; then
+            uci -q delete firewall.net_login_masq && uci commit firewall
+        fi
+    fi
     pkill -f "$DEST/net_watch.sh" 2>/dev/null || true
     if [ -x /etc/init.d/watchcat ]; then
         /etc/init.d/watchcat enable >/dev/null 2>&1 || true

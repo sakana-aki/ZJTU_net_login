@@ -1,8 +1,9 @@
 #!/bin/sh
 # Enable/disable the campus-net auto-detect + auto-login (OpenWrt/busybox).
-# Use "on" when at school, "off" on holiday/at home. "off" only stops:
+# Use "on" when at school, "off" on holiday/at home. "off" stops:
 #   - the every-minute detection cron entry
 #   - boot autostart (/etc/init.d/net_watch)
+#   - single-device masquerade rules (net_masquerade.sh off)
 # logrotate config + schedule are left alone (no-op when no logs); scripts, config
 # and old logs are never deleted.
 #
@@ -92,10 +93,11 @@ do_on() {
         /etc/init.d/watchcat stop >/dev/null 2>&1 || true
         /etc/init.d/watchcat disable >/dev/null 2>&1 || true
     fi
+    [ -x "$DEST/net_masquerade.sh" ] && "$DEST/net_masquerade.sh" on
     restart_cron
     log_trace "watch enabled"
     echo
-    info "enabled: minute cron + boot autostart restored."
+    info "enabled: minute cron + boot autostart + masquerade restored."
     info "to check/login right now: $DEST/net_watch.sh once"
 }
 
@@ -104,6 +106,7 @@ do_off() {
     del_cron
     remove_init
     stop_running
+    [ -x "$DEST/net_masquerade.sh" ] && "$DEST/net_masquerade.sh" off
     if [ -x /etc/init.d/watchcat ]; then
         /etc/init.d/watchcat enable >/dev/null 2>&1 || true
         /etc/init.d/watchcat start >/dev/null 2>&1 || true
@@ -111,7 +114,7 @@ do_off() {
     restart_cron
     log_trace "watch disabled (logrotate kept)"
     echo
-    info "disabled: minute cron + boot autostart removed. logrotate kept; scripts/logs untouched."
+    info "disabled: minute cron + boot autostart + masquerade removed. logrotate kept; scripts/logs untouched."
     info "back at school: run $0 on"
 }
 
@@ -129,6 +132,7 @@ do_status() {
     echo "  cron entry   : $([ "$cron_on" -ge 1 ] && echo yes || echo no)"
     echo "  boot autostart: $([ "$init_on" -eq 1 ] && echo yes || echo no)"
     echo "  logrotate cfg: $([ -f /etc/logrotate.d/net_login ] && echo present || echo none)"
+    [ -x "$DEST/net_masquerade.sh" ] && "$DEST/net_masquerade.sh" status | sed 's/^/  /'
     echo "  recent access.log ($LOG_DIR/access.log, flash):"
     tail -n 6 "$ACCESS" 2>/dev/null || echo "    (no access.log yet; run: $DEST/net_watch.sh once)"
     echo "  recent error.log ($ERROR):"

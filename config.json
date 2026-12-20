@@ -15,5 +15,9 @@
   "PING_WAIT": 2,
   "HTTP_CHECK_URLS": "http://wifi.vivo.com.cn/generate_204 http://connectivitycheck.platform.hicloud.com/generate_204",
   "HTTP_CHECK_CODE": 204,
-  "HTTP_TIMEOUT": 5
+  "HTTP_TIMEOUT": 5,
+  "MASQUERADE_ENABLE": 1,
+  "MASQ_TTL": 64,
+  "MASQ_NTP_REDIRECT": 1,
+  "MASQ_DISABLE_TCP_TS": 1
 }
