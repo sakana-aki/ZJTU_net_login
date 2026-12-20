@@ -33,6 +33,14 @@ d['default-nameserver'] = ['223.5.5.5', '119.29.29.29', '114.114.114.114']
 d.delete('nameserver-policy')
 d.delete('fallback-filter')
 
+# Skip ad/info pseudo nodes (traffic/expiry banners) so probing doesn't waste
+# full timeout cycles on them or write them into np_eth2_nodes.txt.
+pseudo = /剩余流量|距离下次重置|套餐到期|官网|官方|超时|超\d+小时|看教程|测速改成|邀请好友|更新订阅|PASS-RULE/i
+if c['proxies'].is_a?(Array)
+  real_proxies = c['proxies'].reject { |p| p.is_a?(Hash) && p['name'].is_a?(String) && p['name'] =~ pseudo }
+  c['proxies'] = real_proxies unless real_proxies.empty?
+end
+
 iface = ARGV[5].to_s
 (c['proxies'] || []).each do |p|
   if iface.empty?

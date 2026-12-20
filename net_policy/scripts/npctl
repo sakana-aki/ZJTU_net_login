@@ -326,7 +326,7 @@ fi
 
 rm -rf /usr/share/openclash/np /etc/openclash/np /etc/openclash/np_eth2_nodes.txt /var/run/np_probe.lock /var/run/np_watchdog.lock /var/run/np_mode_guard.lock /var/run/np_wan_guard.lock
 rm -f /etc/hotplug.d/iface/30-np-wan-link
-rm -f /var/run/np_wan.state /var/run/np_campus_ip /var/run/np_lte_sample /var/run/np_notify.last /var/run/np_wan_linkdown /var/run/np_effc.state /var/run/np_eff_alert /var/run/np_lte_surge_ts /var/run/np_lte_win /var/run/np_lte_day
+rm -f /var/run/np_wan.state /var/run/np_campus_ip /var/run/np_lte_sample /var/run/np_notify.last /var/run/np_wan_linkdown /var/run/np_effc.state /var/run/np_eff_alert /var/run/np_lte_surge_ts /var/run/np_lte_win /var/run/np_lte_day /var/run/np_probe_all_eth2 /var/run/np_probe_attempt
 CIP_CLEAN=$(ip -4 addr show dev eth0 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n1)
 [ -n "$CIP_CLEAN" ] && ip rule del from "$CIP_CLEAN" lookup 17001 2>/dev/null
 ip route flush table 17001 2>/dev/null

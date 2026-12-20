@@ -6,7 +6,7 @@
 CTL=${1:-127.0.0.1:19090}
 TIMEOUT=${2:-5000}
 URL=${3:-https://www.google.com/generate_204}
-PAR=${PAR:-4}
+PAR=${PAR:-8}
 TRIES=${TRIES:-2}
 
 J=/tmp/np_proxies.json

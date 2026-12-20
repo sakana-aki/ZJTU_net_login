@@ -9,6 +9,7 @@ WANDEV=$(uci -q get network.wan.device)
 WANDEV=${WANDEV:-eth0}
 MAX_AGE_WAN1=10800    # wan1 是默认出口且名单非空时，最多 3 小时复测一次
 MAX_AGE=21600         # 其余情况 6 小时
+MAX_AGE_ALL_ETH2=43200 # 连续多轮全节点均需走 eth2 时退避至 12 小时（订阅更新仍即时复测）
 LOG=/var/log/np_watchdog.log
 LOCK=/var/run/np_watchdog.lock
 
@@ -105,6 +106,7 @@ if [ "${1:-}" = "chain" ]; then
       la=0
       [ -f "$STAMP" ] && la=$(date -r "$STAMP" +%s 2>/dev/null || echo 0)
       if [ $(( $(date +%s) - la )) -gt 600 ]; then
+        rm -f /var/run/np_probe_all_eth2
         touch "$STAMP"
         /usr/bin/nohup "$NP_DIR/np_probe.sh" >>/var/log/np_probe.log 2>&1 </dev/null &
         log "probe auto-started: runtime config newer than node map"
@@ -136,12 +138,16 @@ $(diag)"
   fi
 fi
 
+WMODE=wan1
+[ -f /var/run/np_wan.state ] && WMODE=$(sed -n 's/^MODE=//p' /var/run/np_wan.state | head -n1)
+
 EFF=$(ip route get 8.8.8.8 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p' | head -n1)
 # In TUN mode the main table may legitimately resolve to utun; the real
 # exit is decided inside Clash, so do not report it as an LTE takeover.
+# In expected LTE failover (WMODE=lte), skip repetitive log noise.
 if [ "$EFF" = "utun" ] && type np_is_tun >/dev/null 2>&1 && np_is_tun; then
   :
-elif [ "$EFF" != "$WANDEV" ]; then
+elif [ "$EFF" != "$WANDEV" ] && [ "${WMODE:-wan1}" != "lte" ]; then
   log "effective default dev=$EFF (want $WANDEV); LTE may be in use"
 fi
 
@@ -157,15 +163,19 @@ fi
 cfg_mtime=$(date -r "$RT" +%s 2>/dev/null || echo 0)
 
 age=$((now - mtime))
-WMODE=wan1
-[ -f /var/run/np_wan.state ] && WMODE=$(sed -n 's/^MODE=//p' /var/run/np_wan.state | head -n1)
 if [ -s "$STATE" ] && [ "${WMODE:-wan1}" = "wan1" ] && \
    { [ "$EFF" = "$WANDEV" ] || { [ "$EFF" = "utun" ] && type np_is_tun >/dev/null 2>&1 && np_is_tun; }; }; then
-  MAX_AGE=$MAX_AGE_WAN1
+  STREAK=$(cat /var/run/np_probe_all_eth2 2>/dev/null)
+  if [ "${STREAK:-0}" -ge 2 ]; then
+    MAX_AGE=$MAX_AGE_ALL_ETH2
+  else
+    MAX_AGE=$MAX_AGE_WAN1
+  fi
 fi
 
 if [ "$age" -gt "$MAX_AGE" ] || [ "$cfg_mtime" -gt $((mtime + 120)) ]; then
-  log "probe triggered: map_age=${age}s cfg_minus_map=$((cfg_mtime - mtime))s"
+  [ "$cfg_mtime" -gt $((mtime + 120)) ] && rm -f /var/run/np_probe_all_eth2
+  log "probe triggered: map_age=${age}s cfg_minus_map=$((cfg_mtime - mtime))s max_age=${MAX_AGE}s"
   "$NP_DIR/np_probe.sh" >/dev/null 2>&1
   exit 0
 fi

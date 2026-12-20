@@ -1,5 +1,5 @@
 #!/bin/sh
-# NP_POLICY custom overwrite (installed by ~/Projects/net_policy/scripts/npctl)
+# NP_POLICY custom overwrite (installed by net_policy/scripts/npctl)
 # Runs after OpenClash's own config edits; $1 = generated config path.
 CONFIG_FILE="$1"
 LOG_FILE="/tmp/openclash.log"
@@ -69,12 +69,13 @@ groups = Value['proxy-groups'].is_a?(Array) ? Value['proxy-groups'] : []
 by_name = {}
 groups.each { |g| by_name[g['name']] = g if g.is_a?(Hash) && g['name'] }
 
-# 3) keep ad/pseudo nodes out of automatic selection groups
-pseudo = /剩余流量|距离下次重置|套餐到期|官网|超时|看教程|测速改成|PASS-RULE/i
+# 3) keep ad/pseudo nodes out of selection and automatic groups
+pseudo = /剩余流量|距离下次重置|套餐到期|官网|官方|超时|超\d+小时|看教程|测速改成|邀请好友|更新订阅|PASS-RULE/i
 groups.each do |g|
   next unless g.is_a?(Hash) && g['proxies'].is_a?(Array)
-  next unless %w[url-test fallback load-balance].include?(g['type'].to_s)
-  g['proxies'] = g['proxies'].reject { |n| n.is_a?(String) && n =~ pseudo }
+  next unless %w[select url-test fallback load-balance].include?(g['type'].to_s)
+  filtered = g['proxies'].reject { |n| n.is_a?(String) && n =~ pseudo }
+  g['proxies'] = filtered unless filtered.empty?
 end
 
 # 4) 移联 line nodes stay selectable in auto groups (电信 line can be down)

@@ -27,7 +27,7 @@ AES_KEY=$(cfg_get AES_KEY)
 TRYTIME_MAX=$(cfg_get TRYTIME_MAX)
 [ -z "$TRYTIME_MAX" ] && TRYTIME_MAX=1
 TIMEOUT=$(cfg_get TIMEOUT)
-[ -z "$TIMEOUT" ] && TIMEOUT=3
+[ -z "$TIMEOUT" ] && TIMEOUT=6
 # 登录请求必须走 WAN 设备：LTE 故障转移后默认路由可能已切到备用线路，
 # 门户 IP 只有校园网侧可达，不绑定会导致登录请求超时。
 WANDEV=${WANDEV:-$(uci -q get network.wan.device 2>/dev/null)}

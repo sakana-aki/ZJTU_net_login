@@ -13,6 +13,8 @@ TMP=/tmp/np_probe
 
 SRC=$(uci -q get openclash.config.config_path)
 [ -f "$SRC" ] || { echo "np_probe: no source config ($SRC)" >&2; exit 1; }
+WANDEV=$(uci -q get network.wan.device 2>/dev/null)
+WANDEV=${WANDEV:-eth0}
 
 if ! mkdir "$LOCK" 2>/dev/null; then
   age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
@@ -43,7 +45,7 @@ mkdir -p "$TMP"
 # eth2（kmwan 误判/校园网链路故障），不绑定就会把“经 LTE 可达”误判成
 # “wan1 可达”，节点分类全部失真。wan1 真不通时所有节点判失败，正是
 # 期望的回退行为。
-ruby "$NP_DIR/genconfig.rb" "$SRC" "$TMP/config.yaml" 17899 19090 17853 eth0 || exit 1
+ruby "$NP_DIR/genconfig.rb" "$SRC" "$TMP/config.yaml" 17899 19090 17853 "$WANDEV" || exit 1
 "$CORE" -t -d "$TMP" -f "$TMP/config.yaml" >"$TMP/test.log" 2>&1 || {
   echo "np_probe: generated config failed the test" >&2
   exit 1
@@ -64,9 +66,9 @@ if [ "${n:-0}" -le 0 ]; then
   exit 1
 fi
 
-# PAR=4：全灭场景下 54 个节点每个要 3×8s 才判失败，并发翻倍可把
-# 11 分钟的探测压到 ~5.5 分钟；正常可达时几乎无影响。
-PAR=4 TRIES=3 sh "$NP_DIR/delay.sh" 127.0.0.1:19090 8000 >"$TMP/results.tsv" 2>"$TMP/summary"
+# PAR=8, TRIES=2, 5s timeout：即使全灭场景也能把 ~50 个节点的探测压到 ~1 分钟内，
+# 同时仍保留二次重试以过滤单次握手抖动。
+PAR=${NP_PROBE_PAR:-8} TRIES=${NP_PROBE_TRIES:-2} sh "$NP_DIR/delay.sh" 127.0.0.1:19090 "${NP_PROBE_TIMEOUT:-5000}" >"$TMP/results.tsv" 2>"$TMP/summary"
 total=$(wc -l < "$TMP/results.tsv")
 [ "$total" -gt 0 ] || { echo "np_probe: no probe results" >&2; exit 1; }
 expected=$(jq -r '
@@ -91,8 +93,23 @@ fi
 cp "$TMP/new.txt" "$STATE"
 touch "$STATE"
 
-echo "np_probe: total=$total eth2=$(wc -l < "$STATE") changed=$changed"
+eth2_cnt=$(wc -l < "$STATE")
+echo "np_probe: total=$total eth2=$eth2_cnt changed=$changed"
 cat "$TMP/summary" >&2
+
+# 记录 wan1 正常时的连续全灭次数，供 np_watchdog 退避复测间隔，避免每 3 小时空跑
+STREAK_FILE=/var/run/np_probe_all_eth2
+if [ "$eth2_cnt" -ge "$total" ]; then
+  wmode=wan1
+  [ -f /var/run/np_wan.state ] && wmode=$(sed -n 's/^MODE=//p' /var/run/np_wan.state | head -n1)
+  car=$(cat "/sys/class/net/$WANDEV/carrier" 2>/dev/null)
+  if [ "${wmode:-wan1}" = "wan1" ] && [ "${car:-1}" = "1" ]; then
+    prev=$(cat "$STREAK_FILE" 2>/dev/null)
+    echo $(( ${prev:-0} + 1 )) > "$STREAK_FILE"
+  fi
+else
+  rm -f "$STREAK_FILE"
+fi
 
 if [ "$changed" = 1 ] && [ "$(uci -q get openclash.config.enable)" = 1 ] && pidof clash >/dev/null 2>&1; then
   # /tmp/openclash.change makes the init script skip config regeneration,

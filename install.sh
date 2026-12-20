@@ -30,6 +30,7 @@ need_files() {
     [ -f "$DEST/net_login.sh" ] || die "missing $DEST/net_login.sh"
     [ -f "$DEST/net_watch.sh" ] || die "missing $DEST/net_watch.sh"
     [ -f "$CONF" ]              || die "missing $CONF"
+    chmod 600 "$CONF" 2>/dev/null
     chmod +x "$DEST/net_login.sh" "$DEST/net_watch.sh" "$DEST/install.sh" 2>/dev/null
 }
 

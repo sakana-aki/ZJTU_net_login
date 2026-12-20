@@ -53,7 +53,11 @@ if command -v conntrack >/dev/null 2>&1; then
       print b, s, d, p
   }' | sort -rn | head -n 3 | while read -r b s d p; do
     host=$(awk -v ip="$s" '$3==ip {print $4; exit}' "$DHCP" 2>/dev/null)
-    echo "- **会话**：${host:-$s}（$s）→ $d:${p:-?}，累计 $(( b / 1048576 )) MB"
+    case "$d" in
+      198.18.*|198.19.*) kind="代理 Fake-IP" ;;
+      *)                 kind="直连" ;;
+    esac
+    echo "- **会话**：${host:-$s}（$s）→ $d:${p:-?}（$kind），累计 $(( b / 1048576 )) MB"
   done
 fi
 exit 0

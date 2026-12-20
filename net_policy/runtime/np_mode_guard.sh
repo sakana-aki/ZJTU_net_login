@@ -22,9 +22,16 @@ pidof clash >/dev/null 2>&1 || exit 0
 # 用 [o] 防止 grep 自己的命令行命中而永远跳过
 ps w 2>/dev/null | grep -q '/etc/init.d/[o]penclash' && exit 0
 
-# 防重入（上一轮 reload 还没结束时 cron 又拉起）
-[ -d "$LOCK" ] && exit 0
-mkdir "$LOCK" 2>/dev/null || exit 0
+# 防重入（上一轮 reload 还没结束时 cron 又拉起；超时 180 秒自动清理残留锁）
+if ! mkdir "$LOCK" 2>/dev/null; then
+  lock_age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
+  if [ "$lock_age" -gt 180 ]; then
+    rm -rf "$LOCK"
+    mkdir "$LOCK" 2>/dev/null || exit 0
+  else
+    exit 0
+  fi
+fi
 trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 
 mode=$(uci -q get openclash.config.proxy_mode)

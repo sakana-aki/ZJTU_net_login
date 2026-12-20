@@ -46,7 +46,7 @@ HTTP_TIMEOUT=$(cfg_get HTTP_TIMEOUT);       [ -z "$HTTP_TIMEOUT" ]   && HTTP_TIM
 
 # stamp in /tmp: cleared on reboot => first cron after boot always checks
 STAMP="${TMPDIR:-/tmp}/.net_login.last"
-STATE="${TMPDIR:-/tmp}/.net_login.state"   # last verdict: ok|campus|l2
+STATE="${TMPDIR:-/tmp}/.net_login.state"   # last verdict: ok|campus|l2|linkdown
 ERR_STATE="${TMPDIR:-/tmp}/.net_error.state"  # last throttled error: epoch\nmessage
 HEAL_STAMP="${TMPDIR:-/tmp}/.net_heal.last"  # last time we re-DHCP'd the WAN
 HEAL_INTERVAL=$(cfg_get HEAL_INTERVAL); [ -z "$HEAL_INTERVAL" ] && HEAL_INTERVAL=600
@@ -72,12 +72,66 @@ say_error()  { say "$ERROR_LOG" ERROR "$@"; }
 # HTTP status code for a URL, or 000 on any failure.
 # 必须绑定 WAN 设备（SO_BINDTODEVICE）：LTE 故障转移后默认路由可能已切到 eth2，
 # 不绑定会把“校园网掉认证（302 门户拦截）”误判成 online，导致永不重新登录。
+# 同时在 dig 可用时通过校园网源 IP 直连国内 DNS 解析并用 --resolve 固定地址，
+# 防止 OpenClash fake-ip（198.18.x.x）或跨口 DNS 串扰。
 WANDEV=${WANDEV:-$(uci -q get network.wan.device 2>/dev/null)}
+
+wan_ip() {
+    [ -n "$WANDEV" ] || return 0
+    ip -4 addr show dev "$WANDEV" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n 1
+}
+
+wan_carrier() {
+    [ -n "$WANDEV" ] || return 0
+    _cf=${WAN_CARRIER_FILE:-/sys/class/net/$WANDEV/carrier}
+    [ -r "$_cf" ] && cat "$_cf" 2>/dev/null
+}
+
+# Exit 2 = dig unavailable (caller falls back to system DNS).
+resolve_wan_ip() {
+    command -v dig >/dev/null 2>&1 || return 2
+    _bind=
+    [ -n "${2:-}" ] && _bind="-b $2"
+    # shellcheck disable=SC2086
+    _ip=$(dig $_bind @223.5.5.5 +short +time=2 +tries=1 A "$1" 2>/dev/null \
+          | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | head -n 1)
+    case "$_ip" in
+        198.18.*|198.19.*|127.*|0.*) _ip= ;;
+    esac
+    printf '%s' "$_ip"
+    return 0
+}
+
 http_code() {
-    if [ -n "$WANDEV" ]; then
-        curl -s --noproxy '*' --interface "$WANDEV" -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null
+    _u=$1
+    if [ -z "$WANDEV" ]; then
+        curl -s --noproxy '*' -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$_u" 2>/dev/null
+        return
+    fi
+    _cip=$(wan_ip)
+    if [ -z "$_cip" ]; then
+        printf '000'
+        return
+    fi
+    _hp=${_u#*://}; _hp=${_hp%%/*}
+    _host=${_hp%%:*}
+    _port=${_hp#*:}
+    if [ "$_port" = "$_hp" ]; then
+        case "$_u" in https://*) _port=443 ;; *) _port=80 ;; esac
+    fi
+    if printf '%s' "$_host" | grep -Eq '^[0-9]{1,3}(\.[0-9]{1,3}){3}$'; then
+        curl -s --noproxy '*' --interface "$WANDEV" -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$_u" 2>/dev/null
+        return
+    fi
+    _rip=$(resolve_wan_ip "$_host" "$_cip")
+    _rrc=$?
+    if [ "$_rrc" -eq 2 ]; then
+        curl -s --noproxy '*' --interface "$WANDEV" -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$_u" 2>/dev/null
+    elif [ -n "$_rip" ]; then
+        curl -s --noproxy '*' --interface "$WANDEV" --resolve "$_host:$_port:$_rip" \
+            -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$_u" 2>/dev/null
     else
-        curl -s --noproxy '*' -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null
+        printf '000'
     fi
 }
 
@@ -136,13 +190,37 @@ portal_code() {
 restore_proxy_fw() {
     [ -x /etc/init.d/openclash ] || return 0
     [ "$(uci -q get openclash.config.enable 2>/dev/null)" = "1" ] || return 0
+    _np_lib=/usr/share/openclash/np/np_lib.sh
+    if [ -r "$_np_lib" ]; then
+        # shellcheck disable=SC1090
+        . "$_np_lib"
+        # ifup is asynchronous: let netifd/fw3 finish before inspecting chains
+        sleep 5
+        _i=0
+        while [ "$_i" -lt 15 ] && np_openclash_busy; do
+            _i=$((_i + 1)); sleep 1
+        done
+        np_chain_ok_retry && return 0
+        /etc/init.d/openclash reload manual >/dev/null 2>&1
+        if np_chain_wait 15 up; then
+            say_access "restore: OpenClash firewall rules reloaded"
+        else
+            say_error "restore failed: OpenClash firewall rules still missing"
+        fi
+        return 0
+    fi
     command -v iptables >/dev/null 2>&1 || return 0
-    iptables -t nat -S PREROUTING >/dev/null 2>&1 || return 0
+    iptables -w 2 -t nat -S PREROUTING >/dev/null 2>&1 || return 0
     # ifup is asynchronous: let netifd finish and fw3 run its reload first
     sleep 8
-    iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && return 0
+    _i=0
+    while [ "$_i" -lt 15 ] && ps w 2>/dev/null | grep -q '/etc/init.d/[o]penclash'; do
+        _i=$((_i + 1)); sleep 1
+    done
+    iptables -w 2 -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash' && return 0
     /etc/init.d/openclash reload manual >/dev/null 2>&1
-    if iptables -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash'; then
+    sleep 3
+    if iptables -w 2 -t nat -S PREROUTING 2>/dev/null | grep -q -- '-j openclash'; then
         say_access "restore: OpenClash firewall rules reloaded"
     else
         say_error "restore failed: OpenClash firewall rules still missing"
@@ -243,11 +321,24 @@ last_line() {
 run_check() {
     if online_domestic; then
         case "$(get_state)" in
-            campus) say_access "recovered" ;;
-            l2)     say_access "recovered (L2 link back)" ;;
-            *)      say_access "online" ;;
+            campus)   say_access "recovered" ;;
+            l2)       say_access "recovered (L2 link back)" ;;
+            linkdown) say_access "recovered (carrier back)" ;;
+            ok)
+                # Steady-state online: skip flash write; keep stdout for interactive runs
+                [ "$QUIET" -ne 1 ] && printf '%s %-5s %s\n' "$(ts)" INFO "online" ;;
+            *)        say_access "online" ;;
         esac
         set_state ok
+        return 0
+    fi
+    # Physical carrier lost (cable unplugged / switch down): ifup wan cannot fix
+    # L1 and would flush fw3/OpenClash rules while LTE failover is active.
+    if [ "$(wan_carrier)" = "0" ]; then
+        if [ "$(get_state)" != linkdown ]; then
+            say_error "physical link down (dev=$WANDEV carrier=0), skipping ifup/login"
+            set_state linkdown
+        fi
         return 0
     fi
     # Campus path down. A de-authed client can still reach the portal, so decide

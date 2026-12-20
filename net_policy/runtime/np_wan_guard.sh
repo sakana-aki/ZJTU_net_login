@@ -114,7 +114,10 @@ resolve_ip() {
 }
 
 check_campus() {
-  [ -n "$CIP" ] || return 1
+  if [ -z "$CIP" ]; then
+    if [ "$CAR" = 0 ]; then CHECK_CODE_LAST=link-down; else CHECK_CODE_LAST=no-ip; fi
+    return 1
+  fi
   for u in $CHECK_URLS; do
     # http://host[:port]/path
     _hp=${u#*://}; _hp=${_hp%%/*}
@@ -151,6 +154,7 @@ lte_ready() { [ -n "$LIP" ] && [ -n "$LGW" ] && [ "$(cat /sys/class/net/$LTEDEV/
 
 set_lte()   { ip route replace default via "$LGW" dev "$LTEDEV" metric "$LTE_METRIC" 2>/dev/null; }
 clear_lte() { ip route del default via "$LGW" dev "$LTEDEV" metric "$LTE_METRIC" 2>/dev/null; }
+save_state() { printf 'MODE=%s\nOKC=%s\nFAILC=%s\n' "$MODE" "$OKC" "$FAILC" > "$STATE"; }
 
 # --- 状态机 ------------------------------------------------------------------
 if check_campus; then
@@ -158,6 +162,7 @@ if check_campus; then
   if [ "$MODE" = lte ] && [ "$OKC" -ge "$OK_N" ]; then
     clear_lte
     MODE=wan1
+    save_state
     log "campus recovered after $OKC checks; back to wan1"
     notify "🟢 Apollo · 已切回校园网" "- **时间**：$(date '+%Y-%m-%d %H:%M:%S')
 - **条件**：健康检查连续 $OKC 次通过
@@ -165,7 +170,7 @@ if check_campus; then
   fi
 else
   FAILC=$((FAILC + 1)); OKC=0
-  if [ "$MODE" = wan1 ] && [ "$FAILC" -eq $((FAIL_N - 1)) ] && [ -x /root/net_login/net_watch.sh ]; then
+  if [ "$MODE" = wan1 ] && [ "$CAR" != 0 ] && [ "$FAILC" -eq $((FAIL_N - 1)) ] && [ -x /root/net_login/net_watch.sh ]; then
     /root/net_login/net_watch.sh once >/dev/null 2>&1 || true
     if check_campus; then
       OKC=1; FAILC=0
@@ -175,16 +180,18 @@ else
   if [ "$MODE" = wan1 ] && [ "$FAILC" -ge "$FAIL_N" ]; then
     if lte_ready && set_lte; then
       MODE=lte
+      save_state
       log "campus check failed ${FAILC}x (code=${CHECK_CODE_LAST:-?}); default -> $LTEDEV"
       notify "🔴 Apollo · 直连流量已切到 LTE" "- **时间**：$(date '+%Y-%m-%d %H:%M:%S')
-- **原因**：校园网健康检查连续 $FAILC 次失败（HTTP ${CHECK_CODE_LAST:-?}）
+- **原因**：校园网健康检查连续 $FAILC 次失败（${CHECK_CODE_LAST:-unknown}）
 - **现状**：直连出口临时改为 $LTEDEV（LTE），代理节点不受影响
 $(diag)
 - **恢复**：校园网恢复后自动切回，并再次通知"
     else
+      save_state
       log "campus down but LTE not ready (lip=$LIP gw=$LGW)"
       notify "🔴 Apollo · wan1 异常且 LTE 不可用" "- **时间**：$(date '+%Y-%m-%d %H:%M:%S')
-- **原因**：校园网健康检查连续失败，且 $LTEDEV 无可用地址/网关
+- **原因**：校园网健康检查连续失败（${CHECK_CODE_LAST:-unknown}），且 $LTEDEV 无可用地址/网关
 - **影响**：直连流量可能中断
 - **建议**：检查 LTE 模块与 SIM 状态"
     fi
@@ -206,7 +213,7 @@ if [ "$MODE" = wan1 ] && [ -n "$LGW" ] && \
 - **现状**：默认出口回到校园网"
 fi
 
-printf 'MODE=%s\nOKC=%s\nFAILC=%s\n' "$MODE" "$OKC" "$FAILC" > "$STATE"
+save_state
 
 # --- 默认出口静默走 LTE 告警 --------------------------------------------------
 # 健康检查走独立路由表，即使主默认路由被切到 eth2 也可能“检查正常”，
