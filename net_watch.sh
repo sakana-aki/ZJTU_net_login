@@ -310,7 +310,10 @@ acquire_lock() {
         rm -f "$LOCK"
     fi
     printf '%s' "$$" > "$LOCK"
-    trap 'rm -f "$LOCK"' EXIT HUP INT TERM
+    trap 'rm -f "$LOCK"' EXIT
+    trap 'rm -f "$LOCK"; exit 129' HUP
+    trap 'rm -f "$LOCK"; exit 130' INT
+    trap 'rm -f "$LOCK"; exit 143' TERM
     return 0
 }
 

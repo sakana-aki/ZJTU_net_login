@@ -24,7 +24,8 @@ ps w 2>/dev/null | grep -q '/etc/init.d/[o]penclash' && exit 0
 
 # 防重入（上一轮 reload 还没结束时 cron 又拉起；超时 180 秒自动清理残留锁）
 if ! mkdir "$LOCK" 2>/dev/null; then
-  lock_age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
+  lock_ts=$(date -r "$LOCK" +%s 2>/dev/null) || exit 0
+  lock_age=$(( $(date +%s) - lock_ts ))
   if [ "$lock_age" -gt 180 ]; then
     rm -rf "$LOCK"
     mkdir "$LOCK" 2>/dev/null || exit 0
@@ -32,7 +33,9 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     exit 0
   fi
 fi
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'rmdir "$LOCK" 2>/dev/null; exit 130' INT
+trap 'rmdir "$LOCK" 2>/dev/null; exit 143' TERM
 
 mode=$(uci -q get openclash.config.proxy_mode)
 cur=$(uci -q get openclash.config.china_ip_route)

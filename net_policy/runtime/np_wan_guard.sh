@@ -35,7 +35,8 @@ fi
 # 防重入：慢速故障转移（net_watch 重登 + 通知）可能超过 60 秒，避免 cron 叠加
 LOCK=/var/run/np_wan_guard.lock
 if ! mkdir "$LOCK" 2>/dev/null; then
-  lock_age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
+  lock_ts=$(date -r "$LOCK" +%s 2>/dev/null) || exit 0
+  lock_age=$(( $(date +%s) - lock_ts ))
   if [ "$lock_age" -gt 180 ]; then
     rm -rf "$LOCK"
     mkdir "$LOCK" 2>/dev/null || exit 0
@@ -43,7 +44,9 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     exit 0
   fi
 fi
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'rmdir "$LOCK" 2>/dev/null; exit 130' INT
+trap 'rmdir "$LOCK" 2>/dev/null; exit 143' TERM
 
 CIP=$(ip -4 addr show dev "$WANDEV" 2>/dev/null | sed -n 's/.*inet \([0-9.]*\)\/.*/\1/p' | head -n1)
 GW=$(ip route show default dev "$WANDEV" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')

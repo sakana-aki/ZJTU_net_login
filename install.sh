@@ -175,7 +175,7 @@ do_install() {
         /etc/init.d/watchcat stop >/dev/null 2>&1 || true
         /etc/init.d/watchcat disable >/dev/null 2>&1 || true
     fi
-    if [ -x "$DEST/net_masquerade.sh" ]; then
+    if [ -x "$DEST/net_masquerade.sh" ] && command -v uci >/dev/null 2>&1; then
         "$DEST/net_masquerade.sh" on || warn "masquerade setup failed (non-fatal)"
     fi
     echo
@@ -245,8 +245,17 @@ do_uninstall() {
             iptables -w 2 -t nat -F net_login_masq_nat 2>/dev/null || true
             iptables -w 2 -t nat -X net_login_masq_nat 2>/dev/null || true
         fi
-        rm -f /etc/firewall.net_login_masq /etc/sysctl.d/99-net_login-masq.conf "$DEST/.masq_orig"
-        command -v sysctl >/dev/null 2>&1 && sysctl -w net.ipv4.tcp_timestamps=1 >/dev/null 2>&1 || true
+        if [ -f /etc/sysctl.d/99-net_login-masq.conf ] || [ -f "$DEST/.masq_orig" ]; then
+            _orig_ts=1
+            if [ -f "$DEST/.masq_orig" ]; then
+                # shellcheck disable=SC1090
+                . "$DEST/.masq_orig" 2>/dev/null || true
+                _orig_ts=${ORIG_TCP_TS:-1}
+            fi
+            rm -f /etc/sysctl.d/99-net_login-masq.conf "$DEST/.masq_orig"
+            command -v sysctl >/dev/null 2>&1 && sysctl -w "net.ipv4.tcp_timestamps=$_orig_ts" >/dev/null 2>&1 || true
+        fi
+        rm -f /etc/firewall.net_login_masq
         if command -v uci >/dev/null 2>&1 && uci -q get firewall.net_login_masq >/dev/null 2>&1; then
             uci -q delete firewall.net_login_masq && uci commit firewall
         fi

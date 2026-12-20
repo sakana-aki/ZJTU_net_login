@@ -26,6 +26,7 @@ FW_WRAPPER=${MASQ_FW_WRAPPER:-/etc/firewall.net_login_masq}
 SYSCTL_CONF=${MASQ_SYSCTL_CONF:-/etc/sysctl.d/99-net_login-masq.conf}
 ORIG_STATE=${MASQ_ORIG_STATE:-$DEST/.masq_orig}
 PROC_UDP=${MASQ_PROC_UDP:-/proc/net/udp}
+PROC_UDP6=${MASQ_PROC_UDP6:-/proc/net/udp6}
 MANGLE_CHAIN=net_login_masq
 NAT_CHAIN=net_login_masq_nat
 
@@ -107,8 +108,15 @@ detect_lan_ip() {
 }
 
 ntp_listening() {
-    [ -r "$PROC_UDP" ] || return 1
-    awk '$2 ~ /:007B$/ {found=1; exit} END {exit !found}' "$PROC_UDP" 2>/dev/null
+    # Check both IPv4 (/proc/net/udp) and dual-stack IPv6 (/proc/net/udp6),
+    # excluding loopback-only listeners (127.0.0.1:123 / [::1]:123).
+    if [ -r "$PROC_UDP" ] && awk '$2 ~ /:007B$/ && $2 != "0100007F:007B" {found=1; exit} END {exit !found}' "$PROC_UDP" 2>/dev/null; then
+        return 0
+    fi
+    if [ -r "$PROC_UDP6" ] && awk '$2 ~ /:007B$/ && $2 != "00000000000000000000000001000000:007B" {found=1; exit} END {exit !found}' "$PROC_UDP6" 2>/dev/null; then
+        return 0
+    fi
+    return 1
 }
 
 clear_mangle_chain() {
@@ -135,13 +143,10 @@ apply_fw() {
     lip=$(detect_lan_ip)
 
     # 1) Fixed IPv4 TTL on campus WAN egress (leaves eth2/tailscale0/br-lan untouched)
-    if ! iptables -w 2 -t mangle -j TTL --help >/dev/null 2>&1; then
-        modprobe xt_HL >/dev/null 2>&1 || true
-    fi
-    if iptables -w 2 -t mangle -j TTL --help >/dev/null 2>&1; then
-        iptables -w 2 -t mangle -N "$MANGLE_CHAIN" 2>/dev/null || true
-        iptables -w 2 -t mangle -F "$MANGLE_CHAIN"
-        iptables -w 2 -t mangle -A "$MANGLE_CHAIN" -o "$wdev" -j TTL --ttl-set "$MASQ_TTL"
+    command -v modprobe >/dev/null 2>&1 && modprobe xt_HL >/dev/null 2>&1 || true
+    iptables -w 2 -t mangle -N "$MANGLE_CHAIN" 2>/dev/null || true
+    iptables -w 2 -t mangle -F "$MANGLE_CHAIN" 2>/dev/null || true
+    if iptables -w 2 -t mangle -A "$MANGLE_CHAIN" -o "$wdev" -j TTL --ttl-set "$MASQ_TTL" 2>/dev/null; then
         if ! iptables -w 2 -t mangle -C POSTROUTING -j "$MANGLE_CHAIN" 2>/dev/null; then
             iptables -w 2 -t mangle -A POSTROUTING -j "$MANGLE_CHAIN"
         fi
@@ -151,16 +156,26 @@ apply_fw() {
     fi
 
     # 2) LAN NTP (UDP/123) redirect to router's local NTP server (only when listening)
+    #    - Skip OpenClash TPROXY-marked packets (0x162) so mangle TPROXY & nat REDIRECT never collide.
+    #    - Insert at top of nat PREROUTING (-I 1) so OpenClash's chain stays last (no watchdog reload).
     if [ "$MASQ_NTP_REDIRECT" = 1 ] && ntp_listening; then
         iptables -w 2 -t nat -N "$NAT_CHAIN" 2>/dev/null || true
-        iptables -w 2 -t nat -F "$NAT_CHAIN"
+        iptables -w 2 -t nat -F "$NAT_CHAIN" 2>/dev/null || true
+        _nat_ok=0
         if [ -n "$lip" ]; then
-            iptables -w 2 -t nat -A "$NAT_CHAIN" -i "$ldev" -p udp --dport 123 ! -d "$lip" -j REDIRECT --to-ports 123
+            iptables -w 2 -t nat -A "$NAT_CHAIN" -i "$ldev" -p udp --dport 123 ! -d "$lip" \
+                -m mark ! --mark 0x162 -j REDIRECT --to-ports 123 2>/dev/null && _nat_ok=1
         else
-            iptables -w 2 -t nat -A "$NAT_CHAIN" -i "$ldev" -p udp --dport 123 -m addrtype ! --dst-type LOCAL -j REDIRECT --to-ports 123
+            iptables -w 2 -t nat -A "$NAT_CHAIN" -i "$ldev" -p udp --dport 123 \
+                -m addrtype ! --dst-type LOCAL -m mark ! --mark 0x162 -j REDIRECT --to-ports 123 2>/dev/null && _nat_ok=1
         fi
-        if ! iptables -w 2 -t nat -C PREROUTING -j "$NAT_CHAIN" 2>/dev/null; then
-            iptables -w 2 -t nat -A PREROUTING -j "$NAT_CHAIN"
+        if [ "$_nat_ok" = 1 ]; then
+            if ! iptables -w 2 -t nat -C PREROUTING -j "$NAT_CHAIN" 2>/dev/null; then
+                iptables -w 2 -t nat -I PREROUTING 1 -j "$NAT_CHAIN"
+            fi
+        else
+            warn "failed to install LAN NTP redirect rule, skipping"
+            clear_nat_chain
         fi
     else
         clear_nat_chain
@@ -168,22 +183,23 @@ apply_fw() {
 }
 
 install_fw_hook() {
+    command -v uci >/dev/null 2>&1 || return 0
     mkdir -p "$(dirname "$FW_WRAPPER")" 2>/dev/null || true
     cat > "$FW_WRAPPER" <<EOF
 #!/bin/sh
 # Managed by net_login (net_masquerade.sh) — removed automatically on off/uninstall.
-[ -x "$DEST/net_masquerade.sh" ] && "$DEST/net_masquerade.sh" apply
+if [ -x "$DEST/net_masquerade.sh" ]; then
+    "$DEST/net_masquerade.sh" apply
+fi
 EOF
     chmod 755 "$FW_WRAPPER"
 
-    if command -v uci >/dev/null 2>&1; then
-        uci -q delete firewall.net_login_masq >/dev/null 2>&1 || true
-        uci set firewall.net_login_masq=include
-        uci set firewall.net_login_masq.type='script'
-        uci set firewall.net_login_masq.path="$FW_WRAPPER"
-        uci set firewall.net_login_masq.reload='1'
-        uci commit firewall
-    fi
+    uci -q delete firewall.net_login_masq >/dev/null 2>&1 || true
+    uci set firewall.net_login_masq=include
+    uci set firewall.net_login_masq.type='script'
+    uci set firewall.net_login_masq.path="$FW_WRAPPER"
+    uci set firewall.net_login_masq.reload='1'
+    uci commit firewall
 }
 
 remove_fw_hook() {
@@ -197,7 +213,10 @@ remove_fw_hook() {
 }
 
 apply_sysctl() {
-    [ "$MASQ_DISABLE_TCP_TS" = 1 ] || return 0
+    if [ "$MASQ_DISABLE_TCP_TS" != 1 ]; then
+        restore_sysctl
+        return 0
+    fi
     command -v sysctl >/dev/null 2>&1 || return 0
     if [ ! -f "$ORIG_STATE" ]; then
         orig=$(sysctl -n net.ipv4.tcp_timestamps 2>/dev/null)

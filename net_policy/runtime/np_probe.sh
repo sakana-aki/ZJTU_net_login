@@ -17,7 +17,8 @@ WANDEV=$(uci -q get network.wan.device 2>/dev/null)
 WANDEV=${WANDEV:-eth0}
 
 if ! mkdir "$LOCK" 2>/dev/null; then
-  age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
+  lock_ts=$(date -r "$LOCK" +%s 2>/dev/null) || { echo "np_probe: lock contention, try again" >&2; exit 1; }
+  age=$(( $(date +%s) - lock_ts ))
   if [ "$age" -gt 900 ]; then
     rm -rf "$LOCK"
     mkdir "$LOCK" 2>/dev/null || exit 1
@@ -34,9 +35,11 @@ cleanup() {
   rm -rf "$TMP" /tmp/np_proxies.json /tmp/np_names.txt /tmp/np_results.tsv /tmp/np_part_*
   rm -rf "$LOCK"
 }
-# HUP 必须处理：探测经 SSH 启动，会话断开时 sshd 会发 SIGHUP；
-# 以前不捕获 HUP 会导致名单写完但未应用，还留下孤儿内核和 stale 锁。
-trap cleanup EXIT INT TERM HUP
+# HUP 必须处理且显式退出：POSIX sh 中非 EXIT trap 不 exit 会继续执行后续代码。
+trap 'cleanup' EXIT
+trap 'cleanup; exit 129' HUP
+trap 'cleanup; exit 130' INT
+trap 'cleanup; exit 143' TERM
 
 rm -rf "$TMP"
 mkdir -p "$TMP"

@@ -52,7 +52,8 @@ restore_chain() {
 pidof clash >/dev/null 2>&1 || exit 0
 
 if ! mkdir "$LOCK" 2>/dev/null; then
-  lock_age=$(( $(date +%s) - $(date -r "$LOCK" +%s 2>/dev/null || echo 0) ))
+  lock_ts=$(date -r "$LOCK" +%s 2>/dev/null) || exit 0
+  lock_age=$(( $(date +%s) - lock_ts ))
   if [ "$lock_age" -gt 300 ]; then
     rm -rf "$LOCK"
     mkdir "$LOCK" 2>/dev/null || exit 0
@@ -60,7 +61,9 @@ if ! mkdir "$LOCK" 2>/dev/null; then
     exit 0
   fi
 fi
-trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+trap 'rmdir "$LOCK" 2>/dev/null; exit 130' INT
+trap 'rmdir "$LOCK" 2>/dev/null; exit 143' TERM
 
 # --- probe 残留自愈 ----------------------------------------------------------
 # probe 若被 SIGKILL（kill -9/OOM 等不可捕获终止），会留下 stale 锁和
@@ -69,14 +72,16 @@ trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
 # 进程时，判定为残留：清锁、删临时文件、杀掉孤儿内核。
 PROBE_LOCK=/var/run/np_probe.lock
 if [ -d "$PROBE_LOCK" ]; then
-  probe_age=$(( $(date +%s) - $(date -r "$PROBE_LOCK" +%s 2>/dev/null || echo 0) ))
-  if [ "$probe_age" -gt 120 ] && ! ps w 2>/dev/null | grep -q '[n]p_probe\.sh'; then
-    rm -rf "$PROBE_LOCK" /tmp/np_probe /tmp/np_proxies.json /tmp/np_names.txt \
-           /tmp/np_results.tsv /tmp/np_part_*
-    for p in $(ps w 2>/dev/null | awk '/[c]lash_meta -d \/tmp\/np_probe/ {print $1}'); do
-      kill -9 "$p" 2>/dev/null
-    done
-    log "cleaned stale np_probe lock and orphan probe core"
+  if probe_ts=$(date -r "$PROBE_LOCK" +%s 2>/dev/null); then
+    probe_age=$(( $(date +%s) - probe_ts ))
+    if [ "$probe_age" -gt 120 ] && ! ps w 2>/dev/null | grep -q '[n]p_probe\.sh'; then
+      rm -rf "$PROBE_LOCK" /tmp/np_probe /tmp/np_proxies.json /tmp/np_names.txt \
+             /tmp/np_results.tsv /tmp/np_part_*
+      for p in $(ps w 2>/dev/null | awk '/[c]lash_meta -d \/tmp\/np_probe/ {print $1}'); do
+        kill -9 "$p" 2>/dev/null
+      done
+      log "cleaned stale np_probe lock and orphan probe core"
+    fi
   fi
 fi
 
