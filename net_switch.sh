@@ -88,6 +88,10 @@ do_on() {
     need_root
     add_cron
     write_init
+    if [ -x /etc/init.d/watchcat ]; then
+        /etc/init.d/watchcat stop >/dev/null 2>&1 || true
+        /etc/init.d/watchcat disable >/dev/null 2>&1 || true
+    fi
     restart_cron
     log_trace "watch enabled"
     echo
@@ -100,6 +104,10 @@ do_off() {
     del_cron
     remove_init
     stop_running
+    if [ -x /etc/init.d/watchcat ]; then
+        /etc/init.d/watchcat enable >/dev/null 2>&1 || true
+        /etc/init.d/watchcat start >/dev/null 2>&1 || true
+    fi
     restart_cron
     log_trace "watch disabled (logrotate kept)"
     echo

@@ -69,13 +69,22 @@ say() {
 say_access() { say "$ACCESS_LOG" INFO "$@"; }
 say_error()  { say "$ERROR_LOG" ERROR "$@"; }
 
-# HTTP status code for a URL, or 000 on any failure
-http_code() { curl -s --noproxy '*' -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null; }
+# HTTP status code for a URL, or 000 on any failure.
+# 必须绑定 WAN 设备（SO_BINDTODEVICE）：LTE 故障转移后默认路由可能已切到 eth2，
+# 不绑定会把“校园网掉认证（302 门户拦截）”误判成 online，导致永不重新登录。
+WANDEV=${WANDEV:-$(uci -q get network.wan.device 2>/dev/null)}
+http_code() {
+    if [ -n "$WANDEV" ]; then
+        curl -s --noproxy '*' --interface "$WANDEV" -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null
+    else
+        curl -s --noproxy '*' -o /dev/null -m "$HTTP_TIMEOUT" -w '%{http_code}' "$1" 2>/dev/null
+    fi
+}
 
 # online if any target answers ping (fallback only, used when curl is missing)
 online_ping() {
     for t in $PING_TARGETS; do
-        if ping -q -c "$PING_COUNT" -W "$PING_WAIT" "$t" >/dev/null 2>&1; then
+        if ping -q -c "$PING_COUNT" -W "$PING_WAIT" ${WANDEV:+-I "$WANDEV"} "$t" >/dev/null 2>&1; then
             return 0
         fi
     done
@@ -92,7 +101,7 @@ online_domestic() {
 }
 
 # default IPv4 gateway of the WAN link (empty if none)
-default_gw() { ip route 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1; }
+default_gw() { ip route show default ${WANDEV:+dev "$WANDEV"} 2>/dev/null | sed -n 's/^default via \([0-9.]*\).*/\1/p' | head -n 1; }
 
 # ARP state of a neighbor (empty if there is no entry)
 neigh_state() { ip neigh show "$1" 2>/dev/null | awk 'NF{print $NF; exit}'; }
@@ -193,7 +202,7 @@ say_error_throttled() {
 capture_state() {
     s=""
     for t in $PING_TARGETS; do
-        if ping -q -c 1 -W 2 "$t" >/dev/null 2>&1; then s="$s $t=ok"; else s="$s $t=no"; fi
+        if ping -q -c 1 -W 2 ${WANDEV:+-I "$WANDEV"} "$t" >/dev/null 2>&1; then s="$s $t=ok"; else s="$s $t=no"; fi
     done
     gw=$(default_gw); arp=none
     [ -n "$gw" ] && arp=$(neigh_state "$gw")

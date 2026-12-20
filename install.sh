@@ -168,6 +168,10 @@ do_install() {
     add_cron_logrotate
     restart_cron
     write_boot_init
+    if [ -x /etc/init.d/watchcat ]; then
+        /etc/init.d/watchcat stop >/dev/null 2>&1 || true
+        /etc/init.d/watchcat disable >/dev/null 2>&1 || true
+    fi
     echo
     info "install done, running one check now:"
     "$DEST/net_watch.sh" once || echo "[install] check/login did not pass (offline or no real account), see logs above"
@@ -220,6 +224,12 @@ do_uninstall() {
     fi
     info "removed suite cron entries from $CRONTAB"
     [ -f /etc/logrotate.d/net_login ] && { rm -f /etc/logrotate.d/net_login; info "removed /etc/logrotate.d/net_login"; }
+    pkill -f "$DEST/net_watch.sh" 2>/dev/null || true
+    if [ -x /etc/init.d/watchcat ]; then
+        /etc/init.d/watchcat enable >/dev/null 2>&1 || true
+        /etc/init.d/watchcat start >/dev/null 2>&1 || true
+    fi
+    restart_cron
     echo
     info "uninstalled. scripts & logs kept in $DEST and the log dir; delete manually if wanted."
 }
