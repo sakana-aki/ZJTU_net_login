@@ -37,8 +37,12 @@ d['respect-rules'] = false
 if !d['default-nameserver'].is_a?(Array) || d['default-nameserver'].empty?
   d['default-nameserver'] = ['223.5.5.5', '119.29.29.29', '114.114.114.114']
 end
-if !d['proxy-server-nameserver'].is_a?(Array) || d['proxy-server-nameserver'].empty?
-  d['proxy-server-nameserver'] = ['223.5.5.5', '119.29.29.29', '114.114.114.114']
+d['proxy-server-nameserver'] = ['223.5.5.5', '119.29.29.29', '114.114.114.114']
+
+# 1b) Disable Mihomo built-in NTP so chronyd remains the single clock owner.
+if Value['ntp'].is_a?(Hash) && Value['ntp']['enable'] != false
+  Value['ntp'] = { 'enable' => false }
+  changed << 'disable-ntp'
 end
 
 # 2) Per-node egress: nodes whose endpoint is unreachable over wan1 are
@@ -93,6 +97,25 @@ before_len = rules.size
 rules.reject! { |r| r.is_a?(String) && r =~ /\ADOMAIN-SUFFIX\s*,\s*xn--ngstr-lra8j\.com\s*,/i }
 changed << 'ggc-geoip' if rules.size != before_len
 
+# 5b) Strip overly aggressive subscription rule that blocks legitimate domains (e.g. usage.anthropic.com)
+before_usage = rules.size
+rules.reject! { |r| r.is_a?(String) && r =~ /\ADOMAIN-KEYWORD\s*,\s*usage\s*,\s*REJECT\z/i }
+changed << 'drop-usage-reject' if rules.size != before_usage
+
+# 5c) Ensure private/reserved IP-CIDR(6) rules include no-resolve so unmatched overseas Fake-IP
+#     domains do not trigger synchronous domestic DoH lookups before DOMAIN-SUFFIX,cn / GEOIP,CN.
+no_res_re = /\A(IP-CIDR6?)\s*,\s*(127\.0\.0\.0\/8|10\.0\.0\.0\/8|172\.16\.0\.0\/12|192\.168\.0\.0\/16|100\.64\.0\.0\/10|169\.254\.0\.0\/16|224\.0\.0\.0\/4|17\.0\.0\.0\/8|fe80::\/10|fc00::\/7|::1\/128)\s*,\s*([^,]+)\z/i
+nr_changed = false
+rules.map! do |r|
+  if r.is_a?(String) && r =~ no_res_re
+    nr_changed = true
+    "#{$1},#{$2},#{$3.strip},no-resolve"
+  else
+    r
+  end
+end
+changed << 'ipcidr-no-resolve' if nr_changed
+
 # 6) fail closed: the final rule must target a proxy group, never DIRECT
 real = proxies.map { |p| p['name'] }.compact
 idx = rules.rindex { |r| r.is_a?(String) && r =~ /\A(MATCH|FINAL)\s*,/ }
@@ -143,6 +166,16 @@ if pick_name
     else
       r
     end
+  end
+end
+
+# 7) Route OpenClash built-in oc-cn-domain (raw.githubusercontent.com) refresh via main proxy group
+#    because Mihomo (gid 65534) bypasses transparent proxy and direct GitHub fetches fail on restricted WANs.
+main_group = (defined?(target) && target && by_name.key?(target)) ? target : pick_name
+if main_group && Value['rule-providers'].is_a?(Hash) && Value['rule-providers']['oc-cn-domain'].is_a?(Hash)
+  if Value['rule-providers']['oc-cn-domain']['proxy'] != main_group
+    Value['rule-providers']['oc-cn-domain']['proxy'] = main_group
+    changed << 'oc-cn-proxy'
   end
 end
 
