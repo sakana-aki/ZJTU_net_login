@@ -68,6 +68,17 @@ if [ -n "$CIP" ] && [ -n "$GW" ]; then
   fi
 fi
 
+# --- 校园网 eth0 黑洞网段直连绕行 LTE ----------------------------------------
+# 仅在 LTE 口存在且有网关时生效，不走 Clash 代理；无 LTE 口时自动回落默认路由。
+# - 192.200.0.0/24, 199.165.136.0/24: Tailscale 官方控制面/日志（eth0 100% 超时）
+# - 8.156.0.0/16: 阿里云成都新段（守望先锋国服对局机房，eth0 100% 黑洞、eth2 直通）
+LTE_BYPASS_CIDRS=${LTE_BYPASS_CIDRS:-"192.200.0.0/24 199.165.136.0/24 8.156.0.0/16"}
+if [ -n "$LIP" ] && [ -n "$LGW" ]; then
+  for _lte_cidr in $LTE_BYPASS_CIDRS; do
+    ip route replace "$_lte_cidr" via "$LGW" dev "$LTEDEV" src "$LIP" metric 1 2>/dev/null || true
+  done
+fi
+
 # --- 物理链路告警兜底（hotplug 未触发时，最多 1 分钟内补发） ------------------
 LINKFLAG=/var/run/np_wan_linkdown
 CAR=$(cat "/sys/class/net/$WANDEV/carrier" 2>/dev/null)
